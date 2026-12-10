@@ -5,7 +5,7 @@ import PangoCairo from 'gi://PangoCairo';
 import St from 'gi://St';
 import {paintSeries, runs, smoothSpans} from './series.js';
 
-export const COLORS = {codex: [91, 220, 250], claude: [230, 163, 131], deepseek: [169, 146, 255]};
+export const COLORS = {studio: [151, 185, 255], codex: [91, 220, 250], claude: [230, 163, 131], deepseek: [169, 146, 255]};
 
 const AXIS_GUTTER = 44;
 const AXIS_FONT = 'Sans 7';

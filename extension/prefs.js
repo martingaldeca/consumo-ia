@@ -5,11 +5,11 @@ import Gtk from 'gi://Gtk';
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 import {errorMessage, money, UsageError} from './model.js';
 import {fetchDeepSeek, resolveDeepSeekToken, storeToken} from './providers.js';
-import {billingQuery, studioSpendUrl} from './google-studio.js';
+import {billingQuery, prepaidReading, studioSpendUrl} from './google-studio.js';
 
 function addStudioSettings(page, settings, window) {
     const group = new Adw.PreferencesGroup({title: 'Google AI Studio',
-        description: 'Gasto de la API de Gemini. Usa la sesión de Google Cloud CLI y la exportación de Cloud Billing a BigQuery.'});
+        description: 'Cloud Monitoring publica la actividad y los tokens del proyecto. El gasto usa la exportación de Cloud Billing a BigQuery.'});
     page.add(group);
     const config = settings.get_value('studio-config').deepUnpack();
     const fields = {};
@@ -19,7 +19,7 @@ function addStudioSettings(page, settings, window) {
         group.add(fields[key]);
     }
     const row = new Adw.ActionRow({title: 'Aplicar configuración',
-        subtitle: 'Con solo el ID puedes abrir Gasto en AI Studio. Añade la tabla para mostrar importes en la barra.'});
+        subtitle: 'El proyecto y la sesión de gcloud permiten leer las métricas. La tabla es opcional para consultar el gasto.'});
     const save = new Gtk.Button({label: 'Guardar', valign: Gtk.Align.CENTER});
     row.add_suffix(save);
     group.add(row);
@@ -36,6 +36,42 @@ function addStudioSettings(page, settings, window) {
         } catch (error) {
             window.add_toast(new Adw.Toast({title: errorMessage(error.code)}));
         }
+    });
+}
+
+function addPrepaidSettings(page, settings, window) {
+    const group = new Adw.PreferencesGroup({title: 'Prepago de Google AI Studio',
+        description: 'Registra el crédito disponible que muestra Google en Facturación para la cuenta del proyecto guardado.'});
+    page.add(group);
+    const amount = new Adw.EntryRow({title: 'Crédito disponible'});
+    const currency = new Adw.EntryRow({title: 'Moneda (EUR, USD…)'});
+    group.add(amount);
+    group.add(currency);
+    const row = new Adw.ActionRow({title: 'Última lectura de Facturación'});
+    const save = new Gtk.Button({label: 'Registrar saldo', valign: Gtk.Align.CENTER});
+    row.add_suffix(save);
+    group.add(row);
+    const refresh = () => {
+        const config = settings.get_value('studio-config').deepUnpack();
+        const saved = prepaidReading(settings.get_value('studio-prepay').deepUnpack(), config);
+        amount.text = saved ? String(saved.amount).replace('.', ',') : '';
+        currency.text = saved?.currency ?? 'EUR';
+        row.subtitle = saved ? config.project + ' · ' + new Date(saved.time).toLocaleString('es-ES') : config.project ?? 'Guarda primero el proyecto.';
+        save.sensitive = Boolean(studioSpendUrl(config.project));
+    };
+    refresh();
+    const signals = ['studio-config', 'studio-prepay'].map(key => settings.connect('changed::' + key, refresh));
+    window.connect('close-request', () => { signals.forEach(id => settings.disconnect(id)); return false; });
+    save.connect('clicked', () => {
+        const {project, account} = settings.get_value('studio-config').deepUnpack();
+        const saved = {project, account: account ?? '', amount: amount.text.trim().replace(',', '.'),
+            currency: currency.text.trim().toUpperCase(), date: new Date().toISOString()};
+        if (!prepaidReading(saved, saved)) {
+            window.add_toast(new Adw.Toast({title: 'Introduce un importe y una moneda de tres letras.'}));
+            return;
+        }
+        settings.set_value('studio-prepay', new GLib.Variant('a{ss}', saved));
+        window.add_toast(new Adw.Toast({title: 'Saldo de prepago registrado'}));
     });
 }
 
@@ -83,6 +119,7 @@ export default class ConsumoIAPreferences extends ExtensionPreferences {
         page.add(history);
 
         addStudioSettings(page, settings, window);
+        addPrepaidSettings(page, settings, window);
 
         const connection = new Adw.PreferencesGroup({title: 'Conectar DeepSeek',
             description: 'El token se guarda en el llavero de Ubuntu. Puedes usar el mismo que utilizas con Codex.'});

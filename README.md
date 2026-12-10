@@ -1,6 +1,6 @@
 # Consumo IA · v2
 
-Panel para GNOME Shell 46: cuotas de Codex y Claude, actividad de tokens y evolución del saldo de DeepSeek. También muestra el gasto de un proyecto de Google AI Studio. Diseño oscuro tipo IDE, cifras monoespaciadas y acentos cian, terracota y violeta.
+Panel para GNOME Shell 46: cuotas de Codex y Claude, actividad de tokens y evolución del saldo de DeepSeek. Para Google AI Studio muestra peticiones, tokens, gasto y el último saldo de prepago registrado. Diseño oscuro tipo IDE, cifras monoespaciadas y acentos cian, terracota y violeta.
 
 Este repositorio no contiene credenciales ni datos de cuentas. Cada instalación guarda su token de DeepSeek en el llavero local de Ubuntu y su historial en un archivo privado del usuario.
 
@@ -43,6 +43,10 @@ En **Ajustes → Google AI Studio** introduce el ID que aparece tras `project=` 
 1. Usa una cuenta autenticada con `gcloud auth login` e instala el componente `bq` de Google Cloud CLI. Si tienes varias cuentas, introduce en Ajustes el correo que tiene acceso a facturación.
 2. En **Cloud Billing → Exportación de la facturación → Exportación a BigQuery**, localiza la tabla de coste estándar o detallado. Copia su ID en formato `proyecto.dataset.gcp_billing_export_v1_…`. Puede estar en un proyecto distinto al de Gemini. La cuenta necesita **BigQuery Data Viewer** sobre la tabla y **BigQuery Job User** en el proyecto donde se ejecuta la consulta (el de la tabla).
 3. Pulsa **Guardar**. La letra **G** muestra el gasto del mes antes de créditos. En **Resumen → Google AI Studio** se desglosan el coste, los créditos y el total neto de los últimos 28 días, en la moneda de facturación y con los días del Pacífico.
+
+**Actividad y Tokens.** Activa la API de Cloud Monitoring en el proyecto de Gemini. La cuenta de `gcloud` necesita permiso para leer métricas y usar la API en ese proyecto. **Actividad** grafica las peticiones diarias a la API de Gemini. **Tokens** muestra entrada, salida y suma de las métricas de generación publicadas por Google. Se suman los niveles gratuitos y de pago, eligiendo el contador por proyecto para evitar duplicar las cuotas por usuario. Los días se agrupan en UTC. El día actual es parcial y **Total** cubre los datos que Google conserva dentro de los últimos 730 días. Las métricas se actualizan cada 15 minutos y con el botón de actualización, independientemente de BigQuery.
+
+**Prepago.** En **Ajustes → Prepago de Google AI Studio**, registra el crédito disponible y la moneda que indica la página de Facturación. La barra muestra el último saldo registrado y Resumen indica la fecha de la lectura. Si cambias de proyecto o cuenta, solo se muestra un saldo que corresponda a esa conexión.
 
 La extensión consulta únicamente las filas del proyecto elegido y del servicio Gemini API. Lee la exportación cada hora y al pulsar actualizar. BigQuery puede cobrar por la consulta, que tiene un máximo de 1 GiB facturable por ejecución. Los cargos pueden tardar más de 24 horas en aparecer y los períodos anteriores al comienzo de la exportación pueden estar incompletos. El contador mensual de AI Studio puede adelantarse a la exportación. La selección de cuenta, proyecto y tabla se guarda en los ajustes de este equipo junto a la última lectura y su fecha. Si cambia la conexión, el panel descarta los importes de la anterior.
 

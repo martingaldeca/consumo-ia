@@ -31,7 +31,7 @@ if gnome-extensions list --enabled | grep -Fxq 'executor@raujonas.github.io'; th
 fi
 
 install -d "$extension_dir/schemas"
-for filename in metadata.json extension.js model.js providers.js monitor.js history.js series.js sessions.js claude-sessions.js google-studio.js charts.js migration.js prefs.js stylesheet.css; do
+for filename in metadata.json extension.js model.js providers.js monitor.js history.js series.js sessions.js claude-sessions.js google-studio.js google-usage.js charts.js migration.js prefs.js stylesheet.css; do
     install -m 644 "$project_dir/extension/$filename" "$extension_dir/$filename"
 done
 install -m 644 "$project_dir/extension/schemas/org.gnome.shell.extensions.consumo-ia.gschema.xml" "$extension_dir/schemas/"

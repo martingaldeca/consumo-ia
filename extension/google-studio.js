@@ -8,6 +8,17 @@ export function studioSpendUrl(project) {
     return projectId.test(project ?? '') ? 'https://aistudio.google.com/spend?project=' + project : null;
 }
 
+export function prepaidReading(saved, config) {
+    if (!studioSpendUrl(config.project) || saved.project !== config.project || (saved.account ?? '') !== (config.account ?? ''))
+        return null;
+    const time = Date.parse(saved.date);
+    const amount = Number(saved.amount);
+    if (!/^-?\d+(?:\.\d+)?$/.test(saved.amount ?? '') || !Number.isFinite(amount) ||
+        !/^[A-Z]{3}$/.test(saved.currency ?? '') || !Number.isFinite(time))
+        return null;
+    return {amount, currency: saved.currency, time};
+}
+
 export function billingQuery({project, table}) {
     if (!studioSpendUrl(project))
         throw new UsageError('studioProject');

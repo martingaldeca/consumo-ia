@@ -9,7 +9,7 @@ export const REFRESH_TIMEOUT_MS = 25000;
 export const defaultProviders = {codex: fetchCodex, claude: fetchClaude, deepseek: fetchDeepSeek,
     activity: fetchCodexActivity, sessions: fetchDeepSeekSessions, claudeSessions: fetchClaudeSessions};
 
-const refreshIntervalsMs = {studio: 3600000, claude: 300000, activity: 900000, sessions: 900000, claudeSessions: 900000};
+const refreshIntervalsMs = {studio: 3600000, studioTokens: 900000, studioActivity: 900000, claude: 300000, activity: 900000, sessions: 900000, claudeSessions: 900000};
 
 export class UsageMonitor {
     constructor(onChange, providers = defaultProviders, timeoutMs = REFRESH_TIMEOUT_MS) {

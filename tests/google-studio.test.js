@@ -1,4 +1,5 @@
-import {billingQuery, parseStudioSpend, readStudioSnapshot, studioSpendUrl} from '../extension/google-studio.js';
+import {addMetricPoints, studioTokenTotals} from '../extension/google-usage.js';
+import {billingQuery, parseStudioSpend, prepaidReading, readStudioSnapshot, studioSpendUrl} from '../extension/google-studio.js';
 
 function assert(value) {
     if (!value)
@@ -33,3 +34,23 @@ assert(readStudioSnapshot(snapshot, config).balances[0].monthlyCost === 0);
 for (const key of ['project', 'account', 'table'])
     assert(readStudioSnapshot(snapshot, {...config, [key]: 'other'}) === null);
 assert(readStudioSnapshot('{', config) === null);
+
+const date = '2026-04-04';
+const dayPoint = count => ({interval: {startTime: date + 'T00:00:00Z', endTime: '2026-04-05T00:00:00Z'},
+    value: {int64Value: count}});
+const collected = new Map();
+addMetricPoints(collected, [{points: [dayPoint('17')]}]);
+addMetricPoints(collected, [{points: [dayPoint('0')]}]);
+assert(collected.get(date) === 17);
+rejects(() => addMetricPoints(new Map(), [{points: [dayPoint('')]}]), 'invalid');
+rejects(() => addMetricPoints(new Map(), [{points: [{...dayPoint('1'), interval: {}}]}]), 'invalid');
+const data = studioTokenTotals(collected, [new Map([[date, 3]]), new Map([['2026-04-05', 0]])]);
+assert(data.summary.lifetimeTokens === 20 && data.daily[0].input === 3 && data.daily[0].output === 17);
+assert(data.daily[1].input === 0 && data.daily[1].output === null);
+assert(studioTokenTotals(new Map(), []).summary.lifetimeTokens === null);
+const reading = {...config, date: date + 'T12:05:00Z', amount: '0.00', currency: 'EUR'};
+assert(prepaidReading(reading, config).amount === 0);
+assert(prepaidReading({...reading, amount: '-1.25'}, config).amount === -1.25);
+for (const key of ['project', 'account', 'amount', 'currency', 'date'])
+    assert(prepaidReading({...reading, [key]: '?'}, config) === null);
+print('✓ Métricas UTC, acumulado de entrada y salida, ceros y aislamiento del prepago.');

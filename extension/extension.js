@@ -7,7 +7,8 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
-import {fetchStudioSpend, readStudioSnapshot, studioSpendUrl} from './google-studio.js';
+import {fetchStudioSpend, prepaidReading, readStudioSnapshot, studioSpendUrl} from './google-studio.js';
+import {fetchStudioTokens, fetchStudioActivity} from './google-usage.js';
 import {UsageMonitor, defaultProviders} from './monitor.js';
 import {HistoryStore, claudeHistory} from './history.js';
 import {Chart, Meter, COLORS, cssColor} from './charts.js';
@@ -38,6 +39,13 @@ function action(text, callback, style = '') {
     const button = new St.Button({label: text, style_class: 'ai-control ' + style, can_focus: true});
     button.connect('clicked', callback);
     return button;
+}
+
+function openDashboard(url) {
+    Gio.AppInfo.launch_default_for_uri_async(url, global.create_app_launch_context(0, -1), null, (_source, result) => {
+        try { Gio.AppInfo.launch_default_for_uri_finish(result); }
+        catch (_error) { Main.notify('Consumo IA', 'No se pudo abrir el navegador.'); }
+    });
 }
 
 function dateLabel(time, withTime = false) {
@@ -99,6 +107,7 @@ export default class ConsumoIA extends Extension {
         this._button.add_child(panel);
         this._button.menu.actor.add_style_class_name('ai-menu-v2');
         this._buildMenu();
+        const studioProvider = fetch => cancellable => fetch(cancellable, this._settings.get_value('studio-config').deepUnpack());
         this._monitor = new UsageMonitor(() => {
             for (const provider of ['codex', 'claude', 'deepseek']) {
                 const state = this._monitor.states[provider];
@@ -115,14 +124,19 @@ export default class ConsumoIA extends Extension {
                 this._settings.set_string('studio-last-reading', JSON.stringify(snapshot));
             }
             this._render();
-        }, {...defaultProviders, studio: cancellable =>
-            fetchStudioSpend(cancellable, this._settings.get_value('studio-config').deepUnpack())});
+        }, {...defaultProviders, studio: studioProvider(fetchStudioSpend), studioTokens: studioProvider(fetchStudioTokens),
+            studioActivity: studioProvider(fetchStudioActivity)});
         this._settingsSignal = this._settings.connect('changed', (_settings, key) => {
             if (key === 'executor-backup' || key === 'studio-last-reading')
                 return;
+            if (key === 'studio-prepay') {
+                this._render();
+                return;
+            }
             if (key === 'studio-config') {
                 this._recorded.studio = null;
-                this._monitor.reset('studio');
+                for (const id of ['studio', 'studioTokens', 'studioActivity'])
+                    this._monitor.reset(id);
             }
             this._configure();
             if (key === 'credential-revision')
@@ -206,16 +220,7 @@ export default class ConsumoIA extends Extension {
         this._connectDeepSeek.connect('activate', () => this.openPreferences());
         menu.addMenuItem(this._connectDeepSeek);
         this._dashboard = new PopupMenu.PopupImageMenuItem('Abrir panel de DeepSeek', 'external-link-symbolic');
-        this._dashboard.connect('activate', () => {
-            Gio.AppInfo.launch_default_for_uri_async('https://platform.deepseek.com/usage',
-                global.create_app_launch_context(0, -1), null, (_source, result) => {
-                    try {
-                        Gio.AppInfo.launch_default_for_uri_finish(result);
-                    } catch (_error) {
-                        Main.notify('Consumo IA', 'No se pudo abrir el navegador.');
-                    }
-                });
-        });
+        this._dashboard.connect('activate', () => openDashboard('https://platform.deepseek.com/usage'));
         menu.addMenuItem(this._dashboard);
         const preferences = new PopupMenu.PopupImageMenuItem('Ajustes', 'emblem-system-symbolic');
         preferences.connect('activate', () => this.openPreferences());
@@ -225,6 +230,8 @@ export default class ConsumoIA extends Extension {
     _configure() {
         for (const provider of ['codex', 'claude', 'deepseek', 'studio'])
             this._monitor.setEnabled(provider, this._settings.get_boolean('show-' + provider));
+        for (const id of ['studioTokens', 'studioActivity'])
+            this._monitor.setEnabled(id, this._settings.get_boolean('show-studio'));
         this._monitor.setEnabled('activity', this._settings.get_boolean('show-codex'));
         this._monitor.setEnabled('sessions', this._settings.get_boolean('show-deepseek'));
         this._monitor.setEnabled('claudeSessions', this._settings.get_boolean('show-claude'));
@@ -235,6 +242,8 @@ export default class ConsumoIA extends Extension {
             this._monitor.refresh('claude', true);
             this._monitor.refresh('deepseek');
             this._monitor.refresh('studio', true);
+            this._monitor.refresh('studioTokens', true);
+            this._monitor.refresh('studioActivity', true);
             this._monitor.refresh('activity', true);
             this._monitor.refresh('sessions', true);
             this._monitor.refresh('claudeSessions', true);
@@ -297,15 +306,16 @@ export default class ConsumoIA extends Extension {
     _render() {
         if (!this._alive)
             return;
-        const {codex, claude, deepseek, studio, activity, sessions, claudeSessions} = this._monitor.states;
+        const {codex, claude, deepseek, studio, studioTokens, studioActivity, activity, sessions, claudeSessions} = this._monitor.states;
         const mode = this._settings.get_string('indicator-mode');
         const config = this._settings.get_value('studio-config').deepUnpack();
         const studioReading = studio.data ?? (studio.enabled
             ? readStudioSnapshot(this._settings.get_string('studio-last-reading'), config) : null);
-        this._renderIndicator(codex, claude, deepseek, studio, studioReading, mode);
+        const prepaid = prepaidReading(this._settings.get_value('studio-prepay').deepUnpack(), config);
+        this._renderIndicator(codex, claude, deepseek, studio, studioReading, prepaid, mode);
         const states = Object.values(this._monitor.states).filter(state => state.enabled);
         const busy = states.some(state => state.refreshing);
-        const timestamps = [codex, claude, deepseek, studio].filter(state => state.enabled).map(state => state.updatedAt).filter(Boolean);
+        const timestamps = [codex, claude, deepseek, studio, studioTokens, studioActivity].filter(state => state.enabled).map(state => state.updatedAt).filter(Boolean);
         this._updated.text = busy ? 'Sincronizando…' : timestamps.length ? age(Math.min(...timestamps)) : 'Tus modelos, de un vistazo';
         this._refreshButton.reactive = !busy && states.length > 0;
         this._refreshButton.opacity = busy ? 110 : 255;
@@ -321,8 +331,6 @@ export default class ConsumoIA extends Extension {
         const scrollPosition = this._scroll.vscroll.adjustment.value;
         this._charts = {};
         this._body.destroy_all_children();
-        if (studio.enabled && this._tab !== 'summary' && !codex.enabled && !claude.enabled && !deepseek.enabled)
-            this._body.add_child(paragraph('Consulta el gasto de Google AI Studio en Resumen.', 'ai-muted'));
         if (!codex.enabled && !claude.enabled && !deepseek.enabled && !studio.enabled)
             this._body.add_child(paragraph('Activa un proveedor en Ajustes.', 'ai-muted'));
         if (this._tab === 'summary') {
@@ -333,12 +341,13 @@ export default class ConsumoIA extends Extension {
             if (deepseek.enabled)
                 this._renderDeepSeek(deepseek, sessions);
             if (studio.enabled)
-                this._renderStudio(studio, studioReading, config);
+                this._renderStudio(studio, studioReading, config, prepaid);
         } else if (this._tab === 'tokens') {
             const sources = [
                 {id: 'codex', title: 'Codex', state: activity},
                 {id: 'claude', title: 'Claude', state: claudeSessions},
                 {id: 'deepseek', title: 'DeepSeek', state: sessions},
+                {id: 'studio', title: 'Google AI Studio', state: studioTokens},
             ].filter(source => source.state.enabled);
             if (sources.length)
                 this._renderCombined(deepseek, sources);
@@ -350,6 +359,8 @@ export default class ConsumoIA extends Extension {
             if (deepseek.enabled)
                 this._renderLocalTokens(sessions, 'deepseek', 'DeepSeek',
                     'Contados por tus sesiones locales de Codex con DeepSeek; no incluyen otros clientes ni el gasto en dólares.');
+            if (studio.enabled)
+                this._renderStudioTokens(studioTokens);
             if (this._history.error)
                 this._body.add_child(paragraph(this._history.error, 'ai-warning ai-small'));
         } else {
@@ -359,6 +370,8 @@ export default class ConsumoIA extends Extension {
                 this._renderQuotaHistory('claude');
             if (deepseek.enabled)
                 this._renderBalanceHistory(deepseek);
+            if (studio.enabled)
+                this._renderStudioActivity(studioActivity);
             if (this._history.error)
                 this._body.add_child(paragraph(this._history.error, 'ai-warning ai-small'));
         }
@@ -369,7 +382,7 @@ export default class ConsumoIA extends Extension {
         }
     }
 
-    _renderIndicator(codex, claude, deepseek, studio, studioReading, mode) {
+    _renderIndicator(codex, claude, deepseek, studio, studioReading, prepaid, mode) {
         const parts = [];
         const balance = deepseek.data?.balances[0] ?? null;
         for (const [id, title, letter, state, panel] of [
@@ -402,10 +415,13 @@ export default class ConsumoIA extends Extension {
         panel.box.visible = studio.enabled && ['both', 'studio'].includes(mode);
         panel.letter.text = 'G';
         panel.value.text = studioReading?.balances.map(item => money(item.monthlyCost, item.currency, true)).join(' / ') || '—';
+        panel.split.visible = panel.extra.visible = Boolean(prepaid);
+        panel.split.text = 'saldo';
+        panel.extra.text = prepaid ? money(prepaid.amount, prepaid.currency, true) : '';
         panel.warning.text = studio.error || studioReading?.source === 'capture' ? '!' : '';
         this._panelStudioSeparator.visible = panel.box.visible && parts.length > 0;
         if (panel.box.visible)
-            parts.push('Google AI Studio, gasto del mes ' + panel.value.text);
+            parts.push('Google AI Studio, gasto del mes ' + panel.value.text + (prepaid ? ', último saldo registrado ' + panel.extra.text : ''));
         this._button.accessible_name = 'Consumo IA. ' + parts.join('. ');
     }
 
@@ -532,11 +548,49 @@ export default class ConsumoIA extends Extension {
         this._stateNote(card, state);
     }
 
-    _renderStudio(state, reading, {project}) {
+    _renderStudioTokens(state) {
+        const card = this._card('Tokens de Google AI Studio', 'GEMINI API · UTC', 'studio');
+        if (state.data) {
+            const period = tokenPeriod(state.data, this._days);
+            card.add_child(row(label('Tokens publicados del período', 'ai-muted ai-small'),
+                label(number(period.total), 'ai-studio ai-mono')));
+            for (const [key, title] of [['input', 'Entrada'], ['output', 'Salida']]) {
+                const values = period.daily.map(day => day[key]).filter(value => value !== null);
+                card.add_child(row(label(title, 'ai-muted ai-small'),
+                    label(number(values.length ? values.reduce((a, b) => a + b, 0) : null), 'ai-mono ai-small')));
+            }
+            this._addTokenChart(card, 'studio-tokens', state.data, COLORS.studio);
+            card.add_child(paragraph('Generación de contenido. Total reúne los datos disponibles en Cloud Monitoring de los últimos 730 días.', 'ai-muted ai-tiny'));
+        }
+        this._stateNote(card, state);
+    }
+
+    _renderStudioActivity(state) {
+        const card = this._card('Actividad de Google AI Studio', 'PETICIONES · UTC', 'studio');
+        if (state.data) {
+            const start = periodStart(this._days);
+            const points = state.data.daily.map(day => ({time: Date.parse(day.date + 'T12:00:00Z'), value: day.requests}))
+                .filter(point => point.time >= start);
+            const total = points.length ? points.reduce((sum, point) => sum + point.value, 0) : null;
+            card.add_child(row(label('Peticiones a la API de Gemini', 'ai-muted ai-small'), label(number(total), 'ai-studio ai-mono')));
+            const maximum = points.length ? valueWindow(points.map(point => point.value), 0).maximum : 1;
+            this._addChart(card, 'studio-requests', {points, start: start || (points[0]?.time ?? periodStart(1)) - 43200000,
+                end: periodStart(1) + 86400000, kind: 'bars', color: COLORS.studio, minimum: 0, maximum,
+                topLabel: number(maximum, true), bottomLabel: '0',
+                describe: point => dateLabel(point.time) + ' · ' + number(point.value) + ' peticiones'});
+            card.add_child(paragraph('Incluye los métodos y códigos de respuesta del proyecto que registra Google. Total cubre hasta 730 días.', 'ai-muted ai-tiny'));
+        }
+        this._stateNote(card, state);
+    }
+
+    _renderStudio(state, reading, {project}, prepaid) {
         const card = this._card('Google AI Studio', 'GEMINI API', 'studio');
         const url = studioSpendUrl(project);
         if (url)
             card.add_child(label(project, 'ai-muted ai-small'));
+        card.add_child(row(label('Saldo de prepago registrado', 'ai-muted ai-small'),
+            label(prepaid ? money(prepaid.amount, prepaid.currency) : '—', 'ai-studio ai-mono')));
+        card.add_child(label(prepaid ? 'Lectura de Facturación · ' + localDateLabel(prepaid.time) : 'Registra el crédito disponible en Ajustes.', 'ai-muted ai-tiny'));
         for (const item of reading?.balances ?? []) {
             card.add_child(row(label('Gasto del mes · antes de créditos', 'ai-muted ai-small'),
                 label(money(item.monthlyCost, item.currency), 'ai-studio ai-mono')));
@@ -552,12 +606,8 @@ export default class ConsumoIA extends Extension {
         }
         this._stateNote(card, state);
         if (url)
-            card.add_child(action('Abrir gasto en AI Studio', () => {
-                Gio.AppInfo.launch_default_for_uri_async(url, global.create_app_launch_context(0, -1), null, (_source, result) => {
-                    try { Gio.AppInfo.launch_default_for_uri_finish(result); }
-                    catch (_error) { Main.notify('Consumo IA', 'No se pudo abrir el navegador.'); }
-                });
-            }));
+            card.add_child(action('Abrir gasto en AI Studio', () => openDashboard(url)));
+        card.add_child(action('Ver saldo en Facturación', () => openDashboard('https://aistudio.google.com/billing')));
     }
 
     _renderDeepSeek(state, sessions) {
@@ -641,7 +691,7 @@ export default class ConsumoIA extends Extension {
         const tiles = new St.BoxLayout({style_class: 'ai-stats', x_expand: true, vertical: sources.length > 2});
         const periods = sources.map(source => tokenPeriod(source.state.data, this._days));
         for (const [index, source] of sources.entries())
-            tiles.add_child(this._tile('TOKENS DE ' + source.id.toUpperCase() + (this._days === ALL_TIME ? ' · TOTAL' : ' · PERÍODO'),
+            tiles.add_child(this._tile('TOKENS DE ' + source.title.toUpperCase() + (this._days === ALL_TIME ? ' · TOTAL' : ' · PERÍODO'),
                 number(periods[index].total, true), 'ai-' + source.id));
         card.add_child(tiles);
         const balance = deepseek.data?.balances[0] ?? null;

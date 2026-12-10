@@ -1,7 +1,7 @@
 {
   "uuid": "consumo-ia@local",
   "name": "Consumo IA",
-  "description": "Cuotas de Codex y Claude, tokens de Codex, Claude y DeepSeek, gasto de Google AI Studio e historial de consumo en tu barra superior.",
+  "description": "Cuotas de Codex y Claude, tokens y actividad de la API de Gemini, gasto y prepago de Google AI Studio, saldo de DeepSeek e historial de consumo en tu barra superior.",
   "shell-version": ["46"],
   "settings-schema": "org.gnome.shell.extensions.consumo-ia",
   "version": 2
