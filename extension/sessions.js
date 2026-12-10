@@ -6,8 +6,8 @@ export const CACHE_VERSION = 1;
 const CHUNK_SIZE = 1024 * 1024;
 const MARKER = '"token_usage_record"';
 
-export function defaultSessionsRoot(home = GLib.get_home_dir()) {
-    return GLib.build_filenamev([home, '.codex-deepseek', 'sessions']);
+export function defaultSessionsRoot(home = GLib.get_home_dir(), config = GLib.getenv('DEEPSEEK_CODEX_HOME')) {
+    return GLib.build_filenamev([config ?? GLib.build_filenamev([home, '.codex-deepseek']), 'sessions']);
 }
 
 function count(value) {
@@ -84,23 +84,21 @@ export function normalizeCache(value) {
     return {version: CACHE_VERSION, files};
 }
 
-function children(directory, filter) {
+function children(directory, filter, cancellable) {
     const found = [];
     let enumerator = null;
     try {
-        enumerator = Gio.File.new_for_path(directory).enumerate_children(filter, Gio.FileQueryInfoFlags.NONE, null);
+        enumerator = Gio.File.new_for_path(directory).enumerate_children(filter, Gio.FileQueryInfoFlags.NONE, cancellable);
         while (true) {
-            const info = enumerator.next_file(null);
+            const info = enumerator.next_file(cancellable);
             if (!info)
                 break;
             const path = GLib.build_filenamev([directory, info.get_name()]);
             if (info.get_file_type() === Gio.FileType.DIRECTORY)
-                found.push(...children(path, filter));
+                found.push(...children(path, filter, cancellable));
             else
                 found.push(path);
         }
-    } catch (_error) {
-        return found;
     } finally {
         try {
             enumerator?.close(null);
@@ -139,7 +137,18 @@ export class SessionStore {
         root = defaultSessionsRoot()) {
         this.file = Gio.File.new_for_path(path);
         this.root = root;
+        this.errorCode = 'sessions';
         this.data = normalizeCache(null);
+    }
+
+    _normalizeCache(value) {
+        return normalizeCache(value);
+    }
+
+    _record(entry, line) {
+        const record = usageFromLine(line);
+        if (record)
+            addUsage(entry.daily, record);
     }
 
     async load() {
@@ -153,7 +162,7 @@ export class SessionStore {
                     }
                 });
             });
-            this.data = normalizeCache(JSON.parse(new TextDecoder().decode(bytes)));
+            this.data = this._normalizeCache(JSON.parse(new TextDecoder().decode(bytes)));
         } catch (_error) {
         }
     }
@@ -166,22 +175,30 @@ export class SessionStore {
                 throw error;
             if (error.matches?.(Gio.IOErrorEnum, Gio.IOErrorEnum.CANCELLED))
                 throw new UsageError('timeout');
-            throw new UsageError('sessions');
+            throw new UsageError(this.errorCode);
         }
     }
 
     async _collect(cancellable) {
-        const paths = children(this.root, 'standard::name,standard::type').filter(path => path.endsWith('.jsonl'));
+        const paths = children(this.root, 'standard::name,standard::type', cancellable).filter(path => path.endsWith('.jsonl'));
         if (!paths.length)
-            throw new UsageError('sessions');
-        for (const path of paths)
-            await this._tail(path, cancellable);
+            throw new UsageError(this.errorCode);
+        let complete = true;
+        for (const path of paths) {
+            const finished = await this._tail(path, cancellable);
+            complete = complete && finished;
+        }
         const present = new Set(paths);
         for (const path of Object.keys(this.data.files)) {
             if (!present.has(path))
                 delete this.data.files[path];
         }
         const summary = usageSummary(this._usage());
+        if (complete) {
+            summary.localScanThrough = new Date().toISOString().slice(0, 10);
+            if (!summary.daily.length)
+                summary.summary = {lifetimeTokens: 0, peakDailyTokens: 0};
+        }
         await this._save();
         return summary;
     }
@@ -189,13 +206,12 @@ export class SessionStore {
     async _tail(path, cancellable) {
         const file = Gio.File.new_for_path(path);
         const size = file.query_info('standard::size', Gio.FileQueryInfoFlags.NONE, cancellable).get_size();
-        const entry = this.data.files[path] ?? {offset: 0, daily: {}};
-        if (entry.offset > size) {
-            entry.offset = 0;
-            entry.daily = {};
-        }
+        let entry = this.data.files[path] ?? {offset: 0, daily: {}};
+        if (entry.offset > size)
+            entry = {offset: 0, daily: {}};
+        this.data.files[path] = entry;
         if (entry.offset === size)
-            return;
+            return true;
         const source = await stream(file, cancellable);
         try {
             source.seek(entry.offset, GLib.SeekType.SET, cancellable);
@@ -216,15 +232,14 @@ export class SessionStore {
                 for (let index = 0; index < bytes.length; index++) {
                     if (bytes[index] !== 0x0a)
                         continue;
-                    const record = usageFromLine(decoder.decode(bytes.subarray(start, index)));
-                    if (record)
-                        addUsage(entry.daily, record);
+                    this._record(entry, decoder.decode(bytes.subarray(start, index)));
                     start = index + 1;
                 }
                 pending = bytes.slice(start);
             }
             entry.offset = consumed - pending.length;
             this.data.files[path] = entry;
+            return pending.length === 0;
         } finally {
             try {
                 source.close(null);

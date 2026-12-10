@@ -3,8 +3,41 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Gtk from 'gi://Gtk';
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
-import {errorMessage, money} from './model.js';
-import {fetchDeepSeek, readToken, storeToken} from './providers.js';
+import {errorMessage, money, UsageError} from './model.js';
+import {fetchDeepSeek, resolveDeepSeekToken, storeToken} from './providers.js';
+import {billingQuery, studioSpendUrl} from './google-studio.js';
+
+function addStudioSettings(page, settings, window) {
+    const group = new Adw.PreferencesGroup({title: 'Google AI Studio',
+        description: 'Gasto de la API de Gemini. Usa la sesión de Google Cloud CLI y la exportación de Cloud Billing a BigQuery.'});
+    page.add(group);
+    const config = settings.get_value('studio-config').deepUnpack();
+    const fields = {};
+    for (const [key, title] of [['project', 'ID del proyecto de AI Studio'], ['account', 'Correo de gcloud (opcional)'],
+        ['table', 'Tabla de facturación (proyecto.dataset.tabla)']]) {
+        fields[key] = new Adw.EntryRow({title, text: config[key] ?? ''});
+        group.add(fields[key]);
+    }
+    const row = new Adw.ActionRow({title: 'Aplicar configuración',
+        subtitle: 'Con solo el ID puedes abrir Gasto en AI Studio. Añade la tabla para mostrar importes en la barra.'});
+    const save = new Gtk.Button({label: 'Guardar', valign: Gtk.Align.CENTER});
+    row.add_suffix(save);
+    group.add(row);
+    save.connect('clicked', () => {
+        const values = Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.text.trim()]));
+        try {
+            if (values.table)
+                billingQuery(values);
+            else if (!studioSpendUrl(values.project))
+                throw new UsageError('studioProject');
+            settings.set_value('studio-config', new GLib.Variant('a{ss}', values));
+            settings.set_boolean('show-studio', true);
+            window.add_toast(new Adw.Toast({title: 'Proyecto de Google AI Studio guardado'}));
+        } catch (error) {
+            window.add_toast(new Adw.Toast({title: errorMessage(error.code)}));
+        }
+    });
+}
 
 export default class ConsumoIAPreferences extends ExtensionPreferences {
     fillPreferencesWindow(window) {
@@ -21,18 +54,20 @@ export default class ConsumoIAPreferences extends ExtensionPreferences {
         page.add(providers);
         for (const [id, title, subtitle] of [
             ['codex', 'Codex', 'Usa tu sesión actual de CodexBar.'],
+            ['claude', 'Claude', 'Usa tu sesión local de Claude Code y las de ~/.claude-&lt;nombre&gt;.'],
             ['deepseek', 'DeepSeek', 'Saldo de tu cuenta de API.'],
+            ['studio', 'Google AI Studio', 'Gasto del proyecto de Gemini.'],
         ]) {
             const row = new Adw.SwitchRow({title, subtitle});
             settings.bind('show-' + id, row, 'active', Gio.SettingsBindFlags.DEFAULT);
             providers.add(row);
         }
 
-        const appearance = new Adw.PreferencesGroup({title: 'Barra y actualización', description: 'Panel oscuro tipo IDE. Las estadísticas de tokens se actualizan cada 15 minutos.'});
+        const appearance = new Adw.PreferencesGroup({title: 'Barra y actualización', description: 'Panel oscuro tipo IDE. Claude se actualiza cada 5 minutos y los tokens, cada 15 minutos.'});
         page.add(appearance);
-        const modes = ['both', 'codex', 'deepseek', 'icon'];
+        const modes = ['both', 'codex', 'claude', 'deepseek', 'studio', 'icon'];
         const indicator = new Adw.ComboRow({title: 'Mostrar en la barra',
-            model: Gtk.StringList.new(['Codex y DeepSeek', 'Solo Codex', 'Solo DeepSeek', 'Solo icono']),
+            model: Gtk.StringList.new(['Todos los proveedores', 'Solo Codex', 'Solo Claude', 'Solo DeepSeek', 'Solo Google AI Studio', 'Solo icono']),
             selected: modes.indexOf(settings.get_string('indicator-mode'))});
         indicator.connect('notify::selected', () => settings.set_string('indicator-mode', modes[indicator.selected]));
         appearance.add(indicator);
@@ -46,6 +81,8 @@ export default class ConsumoIAPreferences extends ExtensionPreferences {
         const history = new Adw.PreferencesGroup({title: 'Actividad e historial',
             description: 'Tokens diarios de tu cuenta de Codex. Cuota y saldo registrados cada 5 minutos mientras la extensión está activa, durante 30 días. Los días de actividad se agrupan en UTC.'});
         page.add(history);
+
+        addStudioSettings(page, settings, window);
 
         const connection = new Adw.PreferencesGroup({title: 'Conectar DeepSeek',
             description: 'El token se guarda en el llavero de Ubuntu. Puedes usar el mismo que utilizas con Codex.'});
@@ -115,7 +152,7 @@ export default class ConsumoIAPreferences extends ExtensionPreferences {
         };
         save.connect('clicked', saveCredential);
         token.connect('apply', saveCredential);
-        readToken(cancellable).then(value => {
+        resolveDeepSeekToken(cancellable).then(value => {
             if (!closed && !request) {
                 status.title = value ? 'Hay un token guardado' : 'Sin token guardado';
                 status.subtitle = value ? 'Para actualizarlo, introduce otro token válido.' : 'Introduce el token y pulsa Guardar y comprobar.';

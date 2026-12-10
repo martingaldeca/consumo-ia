@@ -1,6 +1,7 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import {addUsage, normalizeCache, SessionStore, usageFromLine, usageSummary} from '../extension/sessions.js';
+import {addUsage, defaultSessionsRoot, normalizeCache, SessionStore, usageFromLine, usageSummary} from '../extension/sessions.js';
+import {tokenTotals} from '../extension/model.js';
 
 const loop = new GLib.MainLoop(null, false);
 let failure = null;
@@ -43,6 +44,10 @@ function removeTree(path) {
 }
 
 async function run() {
+    await test('La ruta de sesiones respeta el directorio del cliente DeepSeek', () => {
+        assert(defaultSessionsRoot('/tmp/home', null) === '/tmp/home/.codex-deepseek/sessions');
+        assert(defaultSessionsRoot('/tmp/home', '/tmp/custom') === '/tmp/custom/sessions');
+    });
     await test('Solo se leen los registros de uso con campos válidos', () => {
         assert(usageFromLine(record('2026-09-13', usage)).tokens === 120);
         assert(usageFromLine(record('2026-09-13', {...usage, total_tokens: undefined}))?.tokens === 120);
@@ -90,6 +95,8 @@ async function run() {
             await first.load();
             const initial = await first.collect(null);
             assert(initial.summary.lifetimeTokens === 120 && initial.daily[0].date === '2026-09-13');
+            assert(initial.localScanThrough === new Date().toISOString().slice(0, 10));
+            assert(tokenTotals(initial, Date.parse('2026-11-05T12:00:00Z')).week === 0);
 
             append(record('2026-09-13', usage) + '\n');
             const second = new SessionStore(cache, GLib.build_filenamev([directory, 'sessions']));
@@ -120,7 +127,8 @@ async function run() {
             append(line.slice(0, 30));
             const store = new SessionStore(GLib.build_filenamev([directory, 'cache.json']), root);
             await store.load();
-            assert((await store.collect(null)).summary.lifetimeTokens === null);
+            const partial = await store.collect(null);
+            assert(partial.summary.lifetimeTokens === null && !partial.localScanThrough);
             append(line.slice(30) + '\n');
             const resumed = new SessionStore(GLib.build_filenamev([directory, 'cache.json']), root);
             await resumed.load();

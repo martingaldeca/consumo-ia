@@ -16,7 +16,17 @@ export function errorMessage(code) {
         unavailable: 'El proveedor no está disponible ahora.',
         invalid: 'El proveedor devolvió datos incompletos.',
         codex: 'No se pudo consultar Codex. Revisa tu sesión.',
+        claudeCredentials: 'Abre Claude Code e inicia sesión con tu suscripción.',
+        claudeUnauthorized: 'La sesión de Claude ha caducado. Abre Claude Code para renovarla.',
+        claudeSessions: 'No se pudo leer el uso local de Claude Code. Abre una sesión de Claude Code para registrar tokens.',
         missingBinary: 'No se encuentra CodexBar en ~/.local/bin.',
+        studioProject: 'Introduce el ID del proyecto de AI Studio en Ajustes.',
+        studioTable: 'Revisa la tabla de exportación de Cloud Billing en Ajustes.',
+        studioCli: 'Instala el comando bq de Google Cloud CLI para consultar la facturación.',
+        studioAuth: 'Renueva la sesión de la cuenta configurada con gcloud auth login.',
+        studioPermission: 'La cuenta necesita leer la tabla y ejecutar consultas en el proyecto de la exportación.',
+        studioBytes: 'La consulta supera el límite de lectura de 1 GiB.',
+        studioQuery: 'Falló la consulta de facturación. Revisa la cuenta y la tabla en Ajustes.',
         activity: 'No se pudo consultar la actividad de Codex.',
         sessions: 'No se encontraron sesiones de Codex con DeepSeek en ~/.codex-deepseek.',
         unsupported: 'Esta versión de Codex no ofrece estadísticas de tokens.',
@@ -56,6 +66,41 @@ export function normalizeCodex(payload) {
     append('secondary', titleFor(usage.secondary, 'Secundaria'), usage.secondary);
     append('tertiary', titleFor(usage.tertiary, 'Adicional'), usage.tertiary);
     return {windows: windows.filter(window => window.windowMinutes === 10080 && window.id !== 'tertiary')};
+}
+
+export function normalizeClaude(payload) {
+    if (!payload || typeof payload !== 'object' || payload.error
+        || !['five_hour', 'seven_day'].some(key => Object.hasOwn(payload, key)))
+        throw new UsageError('invalid');
+    const windows = [];
+    function append(id, title, minutes, value) {
+        if (value === null || value === undefined)
+            return;
+        if (typeof value.utilization !== 'number' || !Number.isFinite(value.utilization) || value.utilization < 0)
+            throw new UsageError('invalid');
+        const reset = typeof value.resets_at === 'string' ? Date.parse(value.resets_at) : NaN;
+        windows.push({id: ['five_hour', 'seven_day'].includes(id) ? id : 'extra-' + id, title, windowMinutes: minutes, usedPercent: value.utilization,
+            remaining: Math.max(0, 100 - value.utilization), resetsAt: Number.isFinite(reset) ? reset : null});
+    }
+    for (const [id, title, minutes] of [
+        ['seven_day', 'Semanal', 10080],
+        ['five_hour', '5 horas', 300],
+        ['seven_day_sonnet', 'Semanal · Sonnet', 10080],
+        ['seven_day_opus', 'Semanal · Opus', 10080],
+    ]) {
+        append(id, title, minutes, payload[id]);
+    }
+    for (const limit of Array.isArray(payload.limits) ? payload.limits : []) {
+        const model = limit?.scope?.model?.display_name;
+        if (limit?.kind !== 'weekly_scoped' || typeof model !== 'string' || !model.trim())
+            continue;
+        const title = 'Semanal · ' + model.trim();
+        if (windows.some(window => window.title.toLowerCase() === title.toLowerCase()))
+            continue;
+        append('seven_day_' + model.trim().toLowerCase(), title, 10080,
+            {utilization: limit.percent, resets_at: limit.resets_at});
+    }
+    return {windows};
 }
 
 export function normalizeDeepSeek(payload) {
@@ -127,7 +172,32 @@ export function normalizeActivity(payload) {
     return {summary, daily: [...days.values()].sort((a, b) => a.date.localeCompare(b.date))};
 }
 
+// Codex concede reinicios de límite canjeables; cada uno caduca por separado.
+export function normalizeResetCredits(payload) {
+    const summary = payload?.rateLimitResetCredits;
+    if (!summary || typeof summary !== 'object')
+        return null;
+    const time = seconds => Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : null;
+    const credits = (Array.isArray(summary.credits) ? summary.credits : [])
+        .filter(credit => credit?.status === 'available')
+        .map(credit => ({grantedAt: time(credit.grantedAt), expiresAt: time(credit.expiresAt)}))
+        .sort((a, b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity));
+    const count = Number.isSafeInteger(summary.availableCount) && summary.availableCount >= 0 ? summary.availableCount : credits.length;
+    return {available: count, credits};
+}
+
+export function resetCredits(data, now = Date.now()) {
+    if (!data)
+        return null;
+    const credits = data.credits.filter(credit => credit.expiresAt === null || credit.expiresAt > now);
+    return {count: data.credits.length ? credits.length : data.available, credits};
+}
+
+export const ALL_TIME = 0;
+
 export function periodStart(days, now = Date.now()) {
+    if (days === ALL_TIME)
+        return 0;
     const date = new Date(now);
     date.setUTCHours(0, 0, 0, 0);
     date.setUTCDate(date.getUTCDate() - days + 1);
@@ -135,11 +205,25 @@ export function periodStart(days, now = Date.now()) {
 }
 
 export function tokenPeriod(data, days, now = Date.now()) {
-    const start = new Date(periodStart(days, now)).toISOString().slice(0, 10);
+    let startTime = periodStart(days, now);
+    const start = new Date(startTime).toISOString().slice(0, 10);
     const end = new Date(now).toISOString().slice(0, 10);
     const daily = (data?.daily ?? []).filter(day => day.date >= start && day.date <= end);
-    return {daily, total: daily.length ? daily.reduce((sum, day) => sum + day.tokens, 0) : null,
-        observedDays: daily.length, expectedDays: days};
+    if (days === ALL_TIME)
+        startTime = daily.reduce((first, day) => Math.min(first, Date.parse(day.date + 'T00:00:00Z')), periodStart(1, now));
+    if (validDay(data?.localScanThrough)) {
+        const recorded = new Set(daily.map(day => day.date));
+        for (let time = startTime; time <= periodStart(1, now); time += 86400000) {
+            const date = new Date(time).toISOString().slice(0, 10);
+            if (date <= data.localScanThrough && !recorded.has(date))
+                daily.push({date, tokens: 0});
+        }
+        daily.sort((a, b) => a.date.localeCompare(b.date));
+    }
+    const dailyTotal = daily.length ? daily.reduce((sum, day) => sum + day.tokens, 0) : null;
+    return {daily, start: startTime,
+        total: days === ALL_TIME ? data?.summary?.lifetimeTokens ?? dailyTotal : dailyTotal,
+        observedDays: daily.length, expectedDays: (periodStart(1, now) - startTime) / 86400000 + 1};
 }
 
 export function tokenTotals(data, now = Date.now()) {
@@ -147,7 +231,7 @@ export function tokenTotals(data, now = Date.now()) {
         today: tokenPeriod(data, 1, now).total,
         week: tokenPeriod(data, 7, now).total,
         month: tokenPeriod(data, 30, now).total,
-        lifetime: data?.summary.lifetimeTokens ?? null,
+        lifetime: tokenPeriod(data, ALL_TIME, now).total,
     };
 }
 
@@ -167,8 +251,8 @@ export function balanceFlow(samples, since = 0) {
 }
 
 export function valueWindow(values, floor = null) {
-    const low = Math.min(...values);
-    const high = Math.max(...values);
+    const low = values.reduce((minimum, value) => Math.min(minimum, value), Infinity);
+    const high = values.reduce((maximum, value) => Math.max(maximum, value), -Infinity);
     const padding = Math.max((high - low) * 0.12, Math.abs(high) * 0.03, 0.01);
     return {minimum: floor ?? low - padding, maximum: high + padding};
 }

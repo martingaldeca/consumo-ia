@@ -9,7 +9,7 @@ codex_binary="$HOME/.local/bin/codex"
 executor_enabled=false
 
 glib-compile-schemas --strict --dry-run "$project_dir/extension/schemas"
-for suite in model monitor migration activity history series sessions; do
+for suite in model monitor migration activity history series sessions claude claude-sessions deepseek google-studio; do
     gjs -m "$project_dir/tests/$suite.test.js"
 done
 gjs -m "$project_dir/tests/codexbar-cli.test.js"
@@ -31,7 +31,7 @@ if gnome-extensions list --enabled | grep -Fxq 'executor@raujonas.github.io'; th
 fi
 
 install -d "$extension_dir/schemas"
-for filename in metadata.json extension.js model.js providers.js monitor.js history.js series.js sessions.js charts.js migration.js prefs.js stylesheet.css; do
+for filename in metadata.json extension.js model.js providers.js monitor.js history.js series.js sessions.js claude-sessions.js google-studio.js charts.js migration.js prefs.js stylesheet.css; do
     install -m 644 "$project_dir/extension/$filename" "$extension_dir/$filename"
 done
 install -m 644 "$project_dir/extension/schemas/org.gnome.shell.extensions.consumo-ia.gschema.xml" "$extension_dir/schemas/"

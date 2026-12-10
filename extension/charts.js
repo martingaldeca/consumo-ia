@@ -5,7 +5,7 @@ import PangoCairo from 'gi://PangoCairo';
 import St from 'gi://St';
 import {paintSeries, runs, smoothSpans} from './series.js';
 
-export const COLORS = {codex: [91, 220, 250], deepseek: [169, 146, 255]};
+export const COLORS = {codex: [91, 220, 250], claude: [230, 163, 131], deepseek: [169, 146, 255]};
 
 const AXIS_GUTTER = 44;
 const AXIS_FONT = 'Sans 7';
@@ -54,7 +54,7 @@ export const Meter = GObject.registerClass({GTypeName: 'ConsumoIAMeterV2'}, clas
 
 export const Chart = GObject.registerClass({GTypeName: 'ConsumoIAChartV2'}, class Chart extends St.DrawingArea {
     _init({points, start, end, color, kind = 'line', maximum = null, minimum = null,
-        topLabel = null, bottomLabel = null, fill = true, describe, onSelect}) {
+        topLabel = null, bottomLabel = null, fill = true, gutter = AXIS_GUTTER, describe, onSelect}) {
         super._init({style_class: 'ai-chart', x_expand: true, reactive: true, can_focus: true,
             accessible_name: 'Gráfica. Usa las flechas izquierda y derecha para consultar valores.'});
         this.points = points;
@@ -66,11 +66,12 @@ export const Chart = GObject.registerClass({GTypeName: 'ConsumoIAChartV2'}, clas
         this._topLabel = topLabel;
         this._bottomLabel = bottomLabel;
         this._fill = fill;
+        this._gutter = gutter;
         this._describe = describe;
         this._onSelect = onSelect;
         const values = points.map(point => point.value);
-        const low = Math.min(...values);
-        const high = Math.max(...values);
+        const low = values.reduce((minimum, value) => Math.min(minimum, value), Infinity);
+        const high = values.reduce((maximum, value) => Math.max(maximum, value), -Infinity);
         const padding = Math.max((high - low) * 0.12, Math.abs(high) * 0.03, 0.01);
         this._minimum = minimum ?? low - padding;
         this._maximum = maximum ?? high + padding;
@@ -102,7 +103,7 @@ export const Chart = GObject.registerClass({GTypeName: 'ConsumoIAChartV2'}, clas
 
     _geometry(width, height) {
         const axis = this._topLabel !== null || this._bottomLabel !== null;
-        const left = 8 + (axis ? AXIS_GUTTER : 0);
+        const left = 8 + (axis ? this._gutter : 0);
         const top = axis ? 16 : 9;
         const bottom = axis ? 13 : 9;
         return {left, top, plotWidth: Math.max(1, width - left - 8), plotHeight: Math.max(1, height - top - bottom)};

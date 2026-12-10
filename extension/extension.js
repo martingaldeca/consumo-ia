@@ -7,11 +7,12 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
-import {UsageMonitor} from './monitor.js';
-import {HistoryStore} from './history.js';
+import {fetchStudioSpend, readStudioSnapshot, studioSpendUrl} from './google-studio.js';
+import {UsageMonitor, defaultProviders} from './monitor.js';
+import {HistoryStore, claudeHistory} from './history.js';
 import {Chart, Meter, COLORS, cssColor} from './charts.js';
-import {age, balanceFlow, countdown, errorMessage, indicatorWindow, money, number, pace, paceColor, percent,
-    periodStart, quotaCeiling, seriesWindow, tokenPeriod, tokenTotals, valueWindow, weeklyWindow} from './model.js';
+import {ALL_TIME, age, balanceFlow, countdown, errorMessage, indicatorWindow, money, number, pace, paceColor, percent,
+    periodStart, quotaCeiling, resetCredits, seriesWindow, tokenPeriod, tokenTotals, valueWindow, weeklyWindow} from './model.js';
 
 function label(text, style = '', expand = false) {
     return new St.Label({text, style_class: style, x_expand: expand, y_align: Clutter.ActorAlign.CENTER});
@@ -46,6 +47,15 @@ function dateLabel(time, withTime = false) {
     });
 }
 
+function localDateLabel(time) {
+    return new Date(time).toLocaleString('es-ES', {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit'});
+}
+
+// Los gráficos de media anchura ceden parte del margen del eje al trazado.
+const COMPACT_GUTTER = 34;
+const SOON_MS = 2 * 86400000;
+const MAX_RESET_ROWS = 4;
+
 export default class ConsumoIA extends Extension {
     enable() {
         this._alive = true;
@@ -65,8 +75,11 @@ export default class ConsumoIA extends Extension {
                 letter: label('', 'ai-panel-letter ' + style),
                 value: label('', 'ai-panel-value'),
                 warning: label('', 'ai-panel-error'),
+                split: label('/', 'ai-panel-separator'),
+                extra: label('', 'ai-panel-value'),
             };
-            for (const actor of [parts.letter, parts.value, parts.warning])
+            parts.split.visible = parts.extra.visible = false;
+            for (const actor of [parts.letter, parts.value, parts.split, parts.extra, parts.warning])
                 box.add_child(actor);
             panel.add_child(box);
             return parts;
@@ -75,23 +88,42 @@ export default class ConsumoIA extends Extension {
         this._panelSeparator = label('·', 'ai-panel-separator');
         this._panelSeparator.visible = false;
         panel.add_child(this._panelSeparator);
+        this._panelClaude = group('ai-panel-claude');
+        this._panelClaudeSeparator = label('·', 'ai-panel-separator');
+        this._panelClaudeSeparator.visible = false;
+        panel.add_child(this._panelClaudeSeparator);
         this._panelDeepSeek = group('ai-panel-deepseek');
+        this._panelStudioSeparator = label('·', 'ai-panel-separator');
+        panel.add_child(this._panelStudioSeparator);
+        this._panelStudio = group('ai-studio');
         this._button.add_child(panel);
         this._button.menu.actor.add_style_class_name('ai-menu-v2');
         this._buildMenu();
         this._monitor = new UsageMonitor(() => {
-            for (const provider of ['codex', 'deepseek']) {
+            for (const provider of ['codex', 'claude', 'deepseek']) {
                 const state = this._monitor.states[provider];
                 if (state.updatedAt && state.updatedAt !== this._recorded[provider]) {
                     this._history.record(provider, state);
                     this._recorded[provider] = state.updatedAt;
                 }
             }
+            const studio = this._monitor.states.studio;
+            if (studio.updatedAt && studio.updatedAt !== this._recorded.studio) {
+                this._recorded.studio = studio.updatedAt;
+                const config = this._settings.get_value('studio-config').deepUnpack();
+                const snapshot = {...config, balances: studio.data.balances, time: studio.updatedAt, source: 'billing'};
+                this._settings.set_string('studio-last-reading', JSON.stringify(snapshot));
+            }
             this._render();
-        });
+        }, {...defaultProviders, studio: cancellable =>
+            fetchStudioSpend(cancellable, this._settings.get_value('studio-config').deepUnpack())});
         this._settingsSignal = this._settings.connect('changed', (_settings, key) => {
-            if (key === 'executor-backup')
+            if (key === 'executor-backup' || key === 'studio-last-reading')
                 return;
+            if (key === 'studio-config') {
+                this._recorded.studio = null;
+                this._monitor.reset('studio');
+            }
             this._configure();
             if (key === 'credential-revision')
                 this._monitor.cancel('deepseek');
@@ -156,7 +188,7 @@ export default class ConsumoIA extends Extension {
         this._periodRow = new St.BoxLayout({style_class: 'ai-period-row'});
         this._periodRow.add_child(label('PERÍODO', 'ai-muted ai-eyebrow', true));
         this._periodButtons = {};
-        for (const [days, text] of [[1, 'Hoy'], [7, '7 días'], [30, '30 días']]) {
+        for (const [days, text] of [[1, 'Hoy'], [7, '7 días'], [30, '30 días'], [ALL_TIME, 'Total']]) {
             const button = action(text, () => {
                 this._days = days;
                 this._render();
@@ -191,17 +223,21 @@ export default class ConsumoIA extends Extension {
     }
 
     _configure() {
-        for (const provider of ['codex', 'deepseek'])
+        for (const provider of ['codex', 'claude', 'deepseek', 'studio'])
             this._monitor.setEnabled(provider, this._settings.get_boolean('show-' + provider));
         this._monitor.setEnabled('activity', this._settings.get_boolean('show-codex'));
         this._monitor.setEnabled('sessions', this._settings.get_boolean('show-deepseek'));
+        this._monitor.setEnabled('claudeSessions', this._settings.get_boolean('show-claude'));
         if (this._timer)
             GLib.Source.remove(this._timer);
         this._timer = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, this._settings.get_int('refresh-seconds'), () => {
             this._monitor.refresh('codex');
+            this._monitor.refresh('claude', true);
             this._monitor.refresh('deepseek');
+            this._monitor.refresh('studio', true);
             this._monitor.refresh('activity', true);
             this._monitor.refresh('sessions', true);
+            this._monitor.refresh('claudeSessions', true);
             return GLib.SOURCE_CONTINUE;
         });
     }
@@ -224,6 +260,31 @@ export default class ConsumoIA extends Extension {
         return card;
     }
 
+    _columns(parent, count) {
+        const box = new St.BoxLayout({x_expand: true, style_class: 'ai-columns'});
+        box.layout_manager.homogeneous = true;
+        parent.add_child(box);
+        return Array.from({length: count}, (_value, index) => {
+            const cell = new St.BoxLayout({vertical: true, x_expand: true,
+                style_class: 'ai-column' + (index ? ' ai-column-divided' : '')});
+            box.add_child(cell);
+            return cell;
+        });
+    }
+
+    _accountName(id) {
+        const {claude, claudeSessions} = this._monitor.states;
+        const known = [...claude.data?.accounts ?? [], ...claudeSessions.data?.accounts ?? []]
+            .find(account => account.id === id && account.email);
+        return known?.email ?? (id === 'default' ? 'Principal' : id);
+    }
+
+    _accountHead(cell, id) {
+        const name = label(this._accountName(id), 'ai-claude ai-small');
+        name.clutter_text.ellipsize = Pango.EllipsizeMode.MIDDLE;
+        cell.add_child(name);
+    }
+
     _stateNote(card, state) {
         if (state.error)
             card.add_child(paragraph(errorMessage(state.error), 'ai-warning ai-small'));
@@ -236,12 +297,15 @@ export default class ConsumoIA extends Extension {
     _render() {
         if (!this._alive)
             return;
-        const {codex, deepseek, activity, sessions} = this._monitor.states;
+        const {codex, claude, deepseek, studio, activity, sessions, claudeSessions} = this._monitor.states;
         const mode = this._settings.get_string('indicator-mode');
-        this._renderIndicator(codex, deepseek, mode);
+        const config = this._settings.get_value('studio-config').deepUnpack();
+        const studioReading = studio.data ?? (studio.enabled
+            ? readStudioSnapshot(this._settings.get_string('studio-last-reading'), config) : null);
+        this._renderIndicator(codex, claude, deepseek, studio, studioReading, mode);
         const states = Object.values(this._monitor.states).filter(state => state.enabled);
         const busy = states.some(state => state.refreshing);
-        const timestamps = [codex, deepseek].filter(state => state.enabled).map(state => state.updatedAt).filter(Boolean);
+        const timestamps = [codex, claude, deepseek, studio].filter(state => state.enabled).map(state => state.updatedAt).filter(Boolean);
         this._updated.text = busy ? 'Sincronizando…' : timestamps.length ? age(Math.min(...timestamps)) : 'Tus modelos, de un vistazo';
         this._refreshButton.reactive = !busy && states.length > 0;
         this._refreshButton.opacity = busy ? 110 : 255;
@@ -257,25 +321,42 @@ export default class ConsumoIA extends Extension {
         const scrollPosition = this._scroll.vscroll.adjustment.value;
         this._charts = {};
         this._body.destroy_all_children();
-        if (!codex.enabled && !deepseek.enabled)
+        if (studio.enabled && this._tab !== 'summary' && !codex.enabled && !claude.enabled && !deepseek.enabled)
+            this._body.add_child(paragraph('Consulta el gasto de Google AI Studio en Resumen.', 'ai-muted'));
+        if (!codex.enabled && !claude.enabled && !deepseek.enabled && !studio.enabled)
             this._body.add_child(paragraph('Activa un proveedor en Ajustes.', 'ai-muted'));
         if (this._tab === 'summary') {
             if (codex.enabled)
                 this._renderCodex(codex, activity);
+            if (claude.enabled)
+                this._renderClaude(claude, claudeSessions);
             if (deepseek.enabled)
-                this._renderDeepSeek(deepseek);
+                this._renderDeepSeek(deepseek, sessions);
+            if (studio.enabled)
+                this._renderStudio(studio, studioReading, config);
         } else if (this._tab === 'tokens') {
-            if (codex.enabled || deepseek.enabled)
-                this._renderCombined(codex, deepseek, activity, sessions);
+            const sources = [
+                {id: 'codex', title: 'Codex', state: activity},
+                {id: 'claude', title: 'Claude', state: claudeSessions},
+                {id: 'deepseek', title: 'DeepSeek', state: sessions},
+            ].filter(source => source.state.enabled);
+            if (sources.length)
+                this._renderCombined(deepseek, sources);
             if (codex.enabled)
                 this._renderTokenTotals(activity);
+            if (claude.enabled)
+                this._renderLocalTokens(claudeSessions, 'claude', 'Claude',
+                    'Uso registrado por Claude Code en este equipo: entrada, salida y caché. No incluye Claude web, móvil ni otros equipos.');
             if (deepseek.enabled)
-                this._renderDeepSeekTokens(sessions);
+                this._renderLocalTokens(sessions, 'deepseek', 'DeepSeek',
+                    'Contados por tus sesiones locales de Codex con DeepSeek; no incluyen otros clientes ni el gasto en dólares.');
             if (this._history.error)
                 this._body.add_child(paragraph(this._history.error, 'ai-warning ai-small'));
         } else {
             if (codex.enabled)
-                this._renderQuotaHistory();
+                this._renderQuotaHistory('codex');
+            if (claude.enabled)
+                this._renderQuotaHistory('claude');
             if (deepseek.enabled)
                 this._renderBalanceHistory(deepseek);
             if (this._history.error)
@@ -288,58 +369,198 @@ export default class ConsumoIA extends Extension {
         }
     }
 
-    _renderIndicator(codex, deepseek, mode) {
-        const window = indicatorWindow(codex.data);
-        const balance = deepseek.data?.balances[0] ?? null;
-        const showCodex = codex.enabled && ['both', 'codex'].includes(mode);
-        const showDeepSeek = deepseek.enabled && ['both', 'deepseek'].includes(mode);
-        this._panelCodex.box.visible = showCodex;
-        this._panelCodex.letter.text = 'C';
-        this._panelCodex.value.text = window ? percent(window.remaining) : '—';
-        this._panelCodex.value.set_style(window ? 'color: ' + cssColor(paceColor(window)) + ';' : '');
-        this._panelCodex.warning.text = codex.error ? '!' : '';
-        this._panelDeepSeek.box.visible = showDeepSeek;
-        this._panelDeepSeek.letter.text = 'D';
-        this._panelDeepSeek.value.text = balance ? money(balance.total, balance.currency, true) : '—';
-        this._panelDeepSeek.warning.text = deepseek.error && deepseek.error !== 'credentials' ? '!' : '';
-        this._panelSeparator.visible = showCodex && showDeepSeek;
+    _renderIndicator(codex, claude, deepseek, studio, studioReading, mode) {
         const parts = [];
-        if (showCodex)
-            parts.push('C ' + this._panelCodex.value.text + (this._panelCodex.warning.text ? ' !' : ''));
-        if (showDeepSeek)
-            parts.push('D ' + this._panelDeepSeek.value.text + (this._panelDeepSeek.warning.text ? ' !' : ''));
-        this._button.accessible_name = 'Consumo IA. ' + parts.join('. ').replace(/^C /, 'Codex ').replace(/D /, 'DeepSeek ');
+        const balance = deepseek.data?.balances[0] ?? null;
+        for (const [id, title, letter, state, panel] of [
+            ['codex', 'Codex', 'C', codex, this._panelCodex],
+            ['claude', 'Claude', 'Cl', claude, this._panelClaude],
+            ['deepseek', 'DeepSeek', 'D', deepseek, this._panelDeepSeek],
+        ]) {
+            panel.box.visible = state.enabled && ['both', id].includes(mode);
+            panel.letter.text = letter;
+            const window = id === 'deepseek' ? null
+                : id === 'claude' ? weeklyWindow(state.data) ?? state.data?.windows[0] : indicatorWindow(state.data);
+            panel.value.text = id === 'deepseek'
+                ? balance ? money(balance.total, balance.currency, true) : '—'
+                : window ? percent(window.remaining) : '—';
+            panel.value.set_style(window ? 'color: ' + cssColor(paceColor(window)) + ';' : '');
+            const others = id === 'claude' ? (state.data?.accounts ?? []).slice(1) : [];
+            const otherWindows = others.map(account => weeklyWindow(account) ?? account.windows[0] ?? null);
+            panel.split.visible = panel.extra.visible = others.length > 0;
+            panel.extra.text = otherWindows.map(other => other ? percent(other.remaining) : '—').join(' / ');
+            panel.extra.set_style(otherWindows[0] ? 'color: ' + cssColor(paceColor(otherWindows[0])) + ';' : '');
+            const failed = (state.error && state.error !== 'credentials')
+                || (state.data?.accounts ?? []).some(account => account.error);
+            panel.warning.text = failed ? '!' : '';
+            if (panel.box.visible)
+                parts.push(title + ' ' + panel.value.text + (others.length ? ' / ' + panel.extra.text : '') + (panel.warning.text ? ' !' : ''));
+        }
+        this._panelSeparator.visible = this._panelCodex.box.visible && (this._panelClaude.box.visible || this._panelDeepSeek.box.visible);
+        this._panelClaudeSeparator.visible = this._panelClaude.box.visible && this._panelDeepSeek.box.visible;
+        const panel = this._panelStudio;
+        panel.box.visible = studio.enabled && ['both', 'studio'].includes(mode);
+        panel.letter.text = 'G';
+        panel.value.text = studioReading?.balances.map(item => money(item.monthlyCost, item.currency, true)).join(' / ') || '—';
+        panel.warning.text = studio.error || studioReading?.source === 'capture' ? '!' : '';
+        this._panelStudioSeparator.visible = panel.box.visible && parts.length > 0;
+        if (panel.box.visible)
+            parts.push('Google AI Studio, gasto del mes ' + panel.value.text);
+        this._button.accessible_name = 'Consumo IA. ' + parts.join('. ');
     }
 
     _renderCodex(state, activity) {
         const card = this._card('Codex', 'SEMANAL', 'codex');
         const window = weeklyWindow(state.data);
-        if (window) {
-            const rhythm = pace(window);
-            const color = paceColor(window);
-            const value = label(percent(window.remaining, 1), 'ai-hero ai-mono');
-            value.set_style('color: ' + cssColor(color) + ';');
-            card.add_child(row(value, label('restante', 'ai-muted')));
-            card.add_child(new Meter(window.remaining, rhythm?.idealRemaining ?? null, color));
-            const resetLabel = (window.resetsAt && window.resetsAt > Date.now() ? 'Reinicia en ' : '') + countdown(window.resetsAt);
-            card.add_child(row(label(percent(window.usedPercent, 1) + ' utilizado', 'ai-small'),
-                label(resetLabel, 'ai-muted ai-small')));
-            if (rhythm) {
-                const delta = new Intl.NumberFormat('es-ES', {maximumFractionDigits: 1, signDisplay: 'always'}).format(rhythm.delta);
-                const status = label(delta + ' pp', 'ai-mono ai-small');
-                status.set_style('color: ' + cssColor(color) + ';');
-                card.add_child(row(label('Ritmo ideal · ' + percent(rhythm.idealRemaining, 1) + ' restante', 'ai-muted ai-small'), status));
-            }
-            const today = tokenPeriod(activity.data, 1);
-            if (today.total !== null)
-                card.add_child(row(label('Tokens hoy · UTC', 'ai-muted ai-small'), label(number(today.total, true), 'ai-codex ai-mono')));
-        } else if (state.data) {
+        if (window)
+            this._renderQuotaWindow(card, window);
+        else if (state.data)
             card.add_child(paragraph('Cuota semanal no disponible.', 'ai-muted'));
+        this._renderResetCredits(card, resetCredits(activity.data?.resetCredits));
+        const today = tokenPeriod(activity.data, 1);
+        if (window && today.total !== null)
+            card.add_child(row(label('Tokens hoy · UTC', 'ai-muted ai-small'), label(number(today.total, true), 'ai-codex ai-mono')));
+        this._stateNote(card, state);
+    }
+
+    _renderResetCredits(card, resets) {
+        if (!resets)
+            return;
+        card.add_child(row(label('Reinicios de límite disponibles', 'ai-small'), label(String(resets.count), 'ai-codex ai-mono')));
+        for (const credit of resets.credits.slice(0, MAX_RESET_ROWS)) {
+            const soon = credit.expiresAt !== null && credit.expiresAt - Date.now() < SOON_MS;
+            card.add_child(row(
+                label(credit.expiresAt === null ? 'Sin caducidad' : 'Caduca en ' + countdown(credit.expiresAt), (soon ? 'ai-warning' : 'ai-muted') + ' ai-tiny'),
+                label(credit.expiresAt === null ? '' : localDateLabel(credit.expiresAt), 'ai-muted ai-mono ai-tiny')));
+        }
+        if (resets.credits.length > MAX_RESET_ROWS)
+            card.add_child(label('+' + (resets.credits.length - MAX_RESET_ROWS) + ' más, con caducidad posterior', 'ai-muted ai-tiny'));
+    }
+
+    _renderQuotaWindow(card, window) {
+        const rhythm = pace(window);
+        const color = paceColor(window);
+        const value = label(percent(window.remaining, 1), 'ai-hero ai-mono');
+        value.set_style('color: ' + cssColor(color) + ';');
+        card.add_child(row(value, label('restante', 'ai-muted')));
+        card.add_child(new Meter(window.remaining, rhythm?.idealRemaining ?? null, color));
+        const resetLabel = (window.resetsAt && window.resetsAt > Date.now() ? 'Reinicia en ' : '') + countdown(window.resetsAt);
+        card.add_child(row(label(percent(window.usedPercent, 1) + ' utilizado', 'ai-small'),
+            label(resetLabel, 'ai-muted ai-small')));
+        if (rhythm) {
+            const delta = new Intl.NumberFormat('es-ES', {maximumFractionDigits: 1, signDisplay: 'always'}).format(rhythm.delta);
+            const status = label(delta + ' pp', 'ai-mono ai-small');
+            status.set_style('color: ' + cssColor(color) + ';');
+            card.add_child(row(label('Ritmo ideal · ' + percent(rhythm.idealRemaining, 1) + ' restante', 'ai-muted ai-small'), status));
+        }
+    }
+
+    _renderQuotaCell(cell, window) {
+        const rhythm = pace(window);
+        const color = paceColor(window);
+        const value = label(percent(window.remaining, 1), 'ai-hero-compact ai-mono');
+        value.set_style('color: ' + cssColor(color) + ';');
+        cell.add_child(value);
+        cell.add_child(new Meter(window.remaining, rhythm?.idealRemaining ?? null, color));
+        cell.add_child(label(percent(window.usedPercent, 1) + ' utilizado', 'ai-small'));
+        cell.add_child(label((window.resetsAt && window.resetsAt > Date.now() ? 'Reinicia en ' : '') + countdown(window.resetsAt), 'ai-muted ai-tiny'));
+        if (rhythm) {
+            const delta = new Intl.NumberFormat('es-ES', {maximumFractionDigits: 1, signDisplay: 'always'}).format(rhythm.delta);
+            const status = label(delta + ' pp', 'ai-mono ai-tiny');
+            status.set_style('color: ' + cssColor(color) + ';');
+            cell.add_child(row(label('Ritmo', 'ai-muted ai-tiny'), status));
+        }
+    }
+
+    _renderClaudeAccounts(state, sessions) {
+        const accounts = state.data.accounts;
+        const card = this._card('Claude', accounts.length + ' CUENTAS', 'claude');
+        const columns = () => this._columns(card, accounts.length);
+        const heads = columns();
+        for (const [index, account] of accounts.entries()) {
+            this._accountHead(heads[index], account.id);
+            heads[index].add_child(label(account.plan?.toUpperCase() ?? 'SUSCRIPCIÓN', 'ai-badge'));
+            if (account.error)
+                heads[index].add_child(paragraph(errorMessage(account.error), 'ai-warning ai-tiny'));
+        }
+        const titles = [];
+        for (const account of accounts) {
+            for (const window of account.windows) {
+                if (!titles.includes(window.title))
+                    titles.push(window.title);
+            }
+        }
+        for (const title of titles) {
+            card.add_child(label(title, 'ai-claude ai-small'));
+            const cells = columns();
+            for (const [index, account] of accounts.entries()) {
+                const window = account.windows.find(candidate => candidate.title === title);
+                if (window)
+                    this._renderQuotaCell(cells[index], window);
+                else
+                    cells[index].add_child(label(account.error ? '—' : 'No disponible', 'ai-muted ai-small'));
+            }
+        }
+        const tokens = accounts.map(account => {
+            const local = sessions.data?.accounts?.find(candidate => candidate.id === account.id && !candidate.error);
+            return local ? tokenPeriod(local, 1).total : null;
+        });
+        if (tokens.some(total => total !== null)) {
+            card.add_child(label('Tokens hoy · UTC', 'ai-muted ai-small'));
+            const cells = columns();
+            for (const [index, total] of tokens.entries())
+                cells[index].add_child(label(number(total, true), 'ai-claude ai-mono'));
         }
         this._stateNote(card, state);
     }
 
-    _renderDeepSeek(state) {
+    _renderClaude(state, sessions) {
+        if (state.data?.accounts?.length > 1) {
+            this._renderClaudeAccounts(state, sessions);
+            return;
+        }
+        const card = this._card('Claude', state.data?.plan?.toUpperCase() ?? 'SUSCRIPCIÓN', 'claude');
+        for (const window of state.data?.windows ?? []) {
+            card.add_child(label(window.title, 'ai-claude ai-small'));
+            this._renderQuotaWindow(card, window);
+        }
+        if (state.data && !state.data.windows.length)
+            card.add_child(paragraph('Cuota de suscripción no disponible.', 'ai-muted'));
+        const today = tokenPeriod(sessions.data, 1);
+        if (today.total !== null)
+            card.add_child(row(label('Tokens hoy · UTC', 'ai-muted ai-small'), label(number(today.total, true), 'ai-claude ai-mono')));
+        this._stateNote(card, state);
+    }
+
+    _renderStudio(state, reading, {project}) {
+        const card = this._card('Google AI Studio', 'GEMINI API', 'studio');
+        const url = studioSpendUrl(project);
+        if (url)
+            card.add_child(label(project, 'ai-muted ai-small'));
+        for (const item of reading?.balances ?? []) {
+            card.add_child(row(label('Gasto del mes · antes de créditos', 'ai-muted ai-small'),
+                label(money(item.monthlyCost, item.currency), 'ai-studio ai-mono')));
+            for (const [title, value] of [['Coste · 28 días', item.cost], ['Créditos · 28 días', item.credits],
+                ['Total neto · 28 días', item.net]])
+                card.add_child(row(label(title, 'ai-muted ai-small'), label(money(value, item.currency), 'ai-mono ai-small')));
+        }
+        if (reading && !reading.balances.length)
+            card.add_child(paragraph('Sin cargos de Gemini registrados en la exportación para este período.', 'ai-muted ai-small'));
+        if (reading?.time) {
+            const origin = reading.source === 'capture' ? 'Captura de AI Studio' : 'Última lectura guardada';
+            card.add_child(label(origin + ' · ' + localDateLabel(reading.time), 'ai-muted ai-small'));
+        }
+        this._stateNote(card, state);
+        if (url)
+            card.add_child(action('Abrir gasto en AI Studio', () => {
+                Gio.AppInfo.launch_default_for_uri_async(url, global.create_app_launch_context(0, -1), null, (_source, result) => {
+                    try { Gio.AppInfo.launch_default_for_uri_finish(result); }
+                    catch (_error) { Main.notify('Consumo IA', 'No se pudo abrir el navegador.'); }
+                });
+            }));
+    }
+
+    _renderDeepSeek(state, sessions) {
         const card = this._card('DeepSeek', 'API', 'deepseek');
         for (const balance of state.data?.balances ?? []) {
             card.add_child(row(label(money(balance.total, balance.currency), 'ai-hero ai-mono ai-deepseek'), label('saldo', 'ai-muted')));
@@ -354,6 +575,11 @@ export default class ConsumoIA extends Extension {
         }
         if (state.data && !state.data.available)
             card.add_child(paragraph('Saldo no disponible para llamadas.', 'ai-warning ai-small'));
+        if (sessions.data)
+            card.add_child(row(label('Tokens hoy · UTC', 'ai-muted ai-small'),
+                label(number(tokenTotals(sessions.data).today, true), 'ai-mono ai-small ai-deepseek')));
+        if (sessions.error)
+            card.add_child(paragraph(errorMessage(sessions.error), 'ai-warning ai-small'));
         this._stateNote(card, state);
     }
 
@@ -381,53 +607,56 @@ export default class ConsumoIA extends Extension {
         return value === null || value === undefined ? '—' : number(value, compact) + ' ' + suffix;
     }
 
-    _tokenGrid(card, totals, style) {
+    _tokenGrid(card, totals, style, compact = false) {
         const grid = new St.BoxLayout({vertical: true, x_expand: true, style_class: 'ai-totals'});
+        const amount = value => compact ? number(value, true) : this._amount(value, 'tokens');
         for (const [title, value] of [['Hoy', totals.today], ['7 días', totals.week], ['30 días', totals.month]])
-            grid.add_child(row(label(title, 'ai-muted ai-small'), label(this._amount(value, 'tokens'), 'ai-mono ai-small')));
-        grid.add_child(row(label('Acumulado total', 'ai-muted ai-small'), label(this._amount(totals.lifetime, 'tokens'), 'ai-mono ai-small ' + style)));
+            grid.add_child(row(label(title, 'ai-muted ai-small'), label(amount(value), 'ai-mono ai-small')));
+        grid.add_child(row(label(compact ? 'Acumulado' : 'Acumulado total', 'ai-muted ai-small'), label(amount(totals.lifetime), 'ai-mono ai-small ' + style)));
         card.add_child(grid);
     }
 
-    _addTokenChart(card, id, data, color) {
+    _tokenFrame(periods) {
+        const values = periods.flatMap(period => period.daily.map(day => day.tokens));
+        return {start: Math.min(...periods.map(period => period.start)), maximum: valueWindow(values.length ? values : [0], 0).maximum};
+    }
+
+    // `frame` permite que varias columnas compartan período y escala.
+    _addTokenChart(card, id, data, color, compact = false, frame = null) {
         const period = tokenPeriod(data, this._days);
-        const values = period.daily.map(day => day.tokens);
-        const {maximum} = valueWindow(values.length ? values : [0], 0);
+        const {start, maximum} = frame ?? this._tokenFrame([period]);
         this._addChart(card, id, {
             points: period.daily.map(day => ({time: Date.parse(day.date + 'T12:00:00Z'), value: day.tokens})),
-            start: periodStart(this._days), end: periodStart(1) + 86400000,
+            start, end: periodStart(1) + 86400000,
             color, kind: 'bars', minimum: 0, maximum,
             topLabel: number(maximum, true), bottomLabel: '0',
-            describe: point => dateLabel(point.time) + ' · ' + number(point.value) + ' tokens',
+            ...(compact ? {gutter: COMPACT_GUTTER} : {}),
+            describe: point => dateLabel(point.time) + ' · ' + (compact ? number(point.value, true) : number(point.value) + ' tokens'),
         });
     }
 
-    _renderCombined(codex, deepseek, activity, sessions) {
-        const badge = [codex.enabled ? 'CODEX' : null, deepseek.enabled ? 'DEEPSEEK' : null].filter(Boolean).join(' · ');
-        const card = this._card(codex.enabled && deepseek.enabled ? 'En conjunto' : 'Consumo del período', badge, 'mixed');
-        const tiles = new St.BoxLayout({style_class: 'ai-stats', x_expand: true});
-        const codexPeriod = tokenPeriod(activity.data, this._days);
-        const deepseekPeriod = tokenPeriod(sessions.data, this._days);
-        if (codex.enabled)
-            tiles.add_child(this._tile('TOKENS DE CODEX · PERÍODO', number(codexPeriod.total, true), 'ai-codex'));
-        if (deepseek.enabled)
-            tiles.add_child(this._tile('TOKENS DE DEEPSEEK · PERÍODO', number(deepseekPeriod.total, true), 'ai-deepseek'));
+    _renderCombined(deepseek, sources) {
+        const badge = sources.map(source => source.id.toUpperCase()).join(' · ');
+        const card = this._card(sources.length > 1 ? 'En conjunto' : 'Consumo del período', badge, 'mixed');
+        const tiles = new St.BoxLayout({style_class: 'ai-stats', x_expand: true, vertical: sources.length > 2});
+        const periods = sources.map(source => tokenPeriod(source.state.data, this._days));
+        for (const [index, source] of sources.entries())
+            tiles.add_child(this._tile('TOKENS DE ' + source.id.toUpperCase() + (this._days === ALL_TIME ? ' · TOTAL' : ' · PERÍODO'),
+                number(periods[index].total, true), 'ai-' + source.id));
         card.add_child(tiles);
         const balance = deepseek.data?.balances[0] ?? null;
         const currency = balance?.currency ?? 'USD';
         const flow = deepseek.enabled
             ? balanceFlow(this._history.data.balances.filter(point => point.currency === currency), periodStart(this._days))
             : null;
-        if (codex.enabled && deepseek.enabled) {
-            const total = codexPeriod.total === null || deepseekPeriod.total === null ? null : codexPeriod.total + deepseekPeriod.total;
-            card.add_child(row(label('En conjunto · período', 'ai-muted ai-small'), label(this._amount(total, 'tokens'), 'ai-mono ai-small ai-mixed')));
+        if (sources.length > 1) {
+            const total = periods.some(period => period.total === null) ? null : periods.reduce((sum, period) => sum + period.total, 0);
+            card.add_child(row(label(this._days === ALL_TIME ? 'En conjunto · total' : 'En conjunto · período', 'ai-muted ai-small'), label(this._amount(total, 'tokens'), 'ai-mono ai-small ai-mixed')));
         }
-        if (codex.enabled)
-            card.add_child(row(label('Codex · acumulado total', 'ai-muted ai-small'),
-                label(this._amount(activity.data?.summary.lifetimeTokens, 'tokens'), 'ai-mono ai-small ai-codex')));
+        for (const source of sources)
+            card.add_child(row(label(source.title + ' · acumulado registrado', 'ai-muted ai-small'),
+                label(this._amount(source.state.data?.summary.lifetimeTokens, 'tokens'), 'ai-mono ai-small ai-' + source.id)));
         if (deepseek.enabled) {
-            card.add_child(row(label('DeepSeek · acumulado registrado', 'ai-muted ai-small'),
-                label(this._amount(sessions.data?.summary.lifetimeTokens, 'tokens'), 'ai-mono ai-small ai-deepseek')));
             card.add_child(row(label('DeepSeek · gastado en el período', 'ai-muted ai-small'),
                 label(flow.spent === null ? '—' : money(flow.spent, currency), 'ai-mono ai-small ai-deepseek')));
             if (flow.added > 0)
@@ -439,7 +668,7 @@ export default class ConsumoIA extends Extension {
             if (flow.spent === null)
                 card.add_child(paragraph('Todavía no hay dos muestras de saldo en este período.', 'ai-muted ai-tiny'));
         }
-        for (const state of [deepseek, sessions]) {
+        for (const state of [...sources.map(source => source.state), ...(deepseek.enabled ? [deepseek] : [])]) {
             if (state.error)
                 card.add_child(paragraph(errorMessage(state.error), 'ai-warning ai-small'));
         }
@@ -449,11 +678,13 @@ export default class ConsumoIA extends Extension {
         const card = this._card('Tokens de Codex', 'ACUMULADO · UTC', 'codex');
         if (state.data) {
             const period = tokenPeriod(state.data, this._days);
-            card.add_child(row(label(number(period.total, true), 'ai-hero ai-mono ai-codex'), label('tokens del período', 'ai-muted ai-small')));
+            card.add_child(row(label(number(period.total, true), 'ai-hero ai-mono ai-codex'), label(this._days === ALL_TIME ? 'tokens totales' : 'tokens del período', 'ai-muted ai-small')));
             if (period.observedDays < period.expectedDays)
                 card.add_child(label(period.observedDays + ' de ' + period.expectedDays + ' días con datos', 'ai-muted ai-small'));
             this._tokenGrid(card, tokenTotals(state.data), 'ai-codex');
             this._addTokenChart(card, 'tokens', state.data, COLORS.codex);
+            if (this._days === ALL_TIME)
+                card.add_child(paragraph('El total incluye el acumulado publicado por tu cuenta; las barras muestran el desglose diario disponible.', 'ai-muted ai-tiny'));
             card.add_child(row(label('Pico diario', 'ai-muted ai-small'), label(this._amount(state.data.summary.peakDailyTokens, 'tokens'), 'ai-mono ai-small')));
             card.add_child(row(label('Racha actual', 'ai-muted ai-small'), label(this._amount(state.data.summary.currentStreakDays, 'días', false), 'ai-mono ai-small')));
             card.add_child(label('Días agrupados en UTC', 'ai-muted ai-tiny'));
@@ -461,31 +692,85 @@ export default class ConsumoIA extends Extension {
         this._stateNote(card, state);
     }
 
-    _renderDeepSeekTokens(state) {
-        const card = this._card('Tokens de DeepSeek', 'SESIONES LOCALES · UTC', 'deepseek');
-        if (state.data) {
+    _renderLocalTokens(state, provider, title, description) {
+        const style = 'ai-' + provider;
+        const card = this._card('Tokens de ' + title, 'SESIONES LOCALES · UTC', provider);
+        if (state.data?.accounts?.length > 1) {
+            this._renderAccountTokens(card, state.data, style);
+            card.add_child(paragraph(description + ' Las barras de las cuentas comparten escala.', 'ai-muted ai-tiny'));
+        } else if (state.data) {
             const period = tokenPeriod(state.data, this._days);
-            card.add_child(row(label(number(period.total, true), 'ai-hero ai-mono ai-deepseek'), label('tokens del período', 'ai-muted ai-small')));
+            card.add_child(row(label(number(period.total, true), 'ai-hero ai-mono ' + style), label(this._days === ALL_TIME ? 'tokens totales' : 'tokens del período', 'ai-muted ai-small')));
             if (period.observedDays < period.expectedDays)
                 card.add_child(label(period.observedDays + ' de ' + period.expectedDays + ' días con datos', 'ai-muted ai-small'));
-            this._tokenGrid(card, tokenTotals(state.data), 'ai-deepseek');
-            this._addTokenChart(card, 'deepseek-tokens', state.data, COLORS.deepseek);
+            this._tokenGrid(card, tokenTotals(state.data), style);
+            this._addTokenChart(card, provider + '-tokens', state.data, COLORS[provider]);
             card.add_child(row(label('Pico diario', 'ai-muted ai-small'), label(this._amount(state.data.summary.peakDailyTokens, 'tokens'), 'ai-mono ai-small')));
-            card.add_child(paragraph('Contados por tus sesiones locales de Codex con DeepSeek; no incluyen otros clientes ni el gasto en dólares.', 'ai-muted ai-tiny'));
+            card.add_child(paragraph(description, 'ai-muted ai-tiny'));
         }
         this._stateNote(card, state);
     }
 
-    _renderQuotaHistory() {
-        const card = this._card('Evolución de cuota', 'CODEX', 'codex');
+    // Una columna por cuenta: tokens del período, totales, barras diarias y pico, alineados por fila.
+    _renderAccountTokens(card, data, style) {
+        const accounts = data.accounts;
+        const columns = () => this._columns(card, accounts.length);
+        const fill = render => {
+            const cells = columns();
+            for (const [index, account] of accounts.entries()) {
+                if (!account.error)
+                    render(cells[index], account);
+            }
+        };
+        const heads = columns();
+        for (const [index, account] of accounts.entries()) {
+            this._accountHead(heads[index], account.id);
+            if (account.error)
+                heads[index].add_child(paragraph(errorMessage(account.error), 'ai-warning ai-tiny'));
+        }
+        fill((cell, account) => {
+            const period = tokenPeriod(account, this._days);
+            cell.add_child(label(number(period.total, true), 'ai-hero-compact ai-mono ' + style));
+            cell.add_child(label(this._days === ALL_TIME ? 'tokens totales' : 'tokens del período', 'ai-muted ai-tiny'));
+            if (period.observedDays < period.expectedDays)
+                cell.add_child(label(period.observedDays + ' de ' + period.expectedDays + ' días con datos', 'ai-muted ai-tiny'));
+        });
+        fill((cell, account) => this._tokenGrid(cell, tokenTotals(account), style, true));
+        const frame = this._tokenFrame(accounts.filter(account => !account.error).map(account => tokenPeriod(account, this._days)));
+        fill((cell, account) => this._addTokenChart(cell, 'claude-tokens-' + account.id, account, COLORS.claude, true, frame));
+        fill((cell, account) => cell.add_child(row(label('Pico diario', 'ai-muted ai-small'),
+            label(number(account.summary.peakDailyTokens, true), 'ai-mono ai-small'))));
+        card.add_child(row(label('Suma de las cuentas · ' + (this._days === ALL_TIME ? 'total' : 'período'), 'ai-muted ai-small'),
+            label(this._amount(tokenPeriod(data, this._days).total, 'tokens'), 'ai-mono ai-small ' + style)));
+    }
+
+    _claudeHistories() {
+        const current = this._monitor.states.claude.data?.accounts?.map(account => account.id);
+        const ids = current ?? ['default', ...Object.keys(this._history.data.claudeAccounts)];
+        return ids.map(id => ({id, samples: claudeHistory(this._history.data, id)}));
+    }
+
+    _renderQuotaHistory(provider) {
+        const card = this._card('Evolución de cuota', provider.toUpperCase(), provider);
         const period = periodStart(this._days);
-        const points = this._history.data.quota.filter(point => point.time >= period)
-            .map(point => ({...point, value: point.used}));
-        const maximum = quotaCeiling(Math.max(0, ...points.map(point => point.value)));
-        this._addChart(card, 'quota', {...seriesWindow(points, period), points, color: COLORS.codex, minimum: 0, maximum,
-            topLabel: percent(maximum), bottomLabel: percent(0),
-            describe: point => dateLabel(point.time, true) + ' UTC · ' + percent(point.value, 1) + ' usado'});
-        card.add_child(paragraph('La escala se ajusta a lo observado. Los trazos continuos son muestras seguidas y los discontinuos, huecos sin observaciones.', 'ai-muted ai-tiny'));
+        const series = (provider === 'claude' ? this._claudeHistories() : [{id: provider, samples: this._history.data.quota}])
+            .map(entry => ({...entry, points: entry.samples.filter(point => point.time >= period).map(point => ({...point, value: point.used}))}));
+        const split = series.length > 1;
+        // Las cuentas comparten escala y período para que las columnas sean comparables.
+        const all = series.flatMap(entry => entry.points).sort((a, b) => a.time - b.time);
+        const maximum = quotaCeiling(all.reduce((highest, point) => Math.max(highest, point.value), 0));
+        const heads = split ? this._columns(card, series.length) : [];
+        const cells = split ? this._columns(card, series.length) : [card];
+        for (const [index, entry] of series.entries()) {
+            if (split)
+                this._accountHead(heads[index], entry.id);
+            this._addChart(cells[index], provider + '-quota' + (split ? '-' + entry.id : ''), {...seriesWindow(all, period),
+                points: entry.points, color: COLORS[provider], minimum: 0, maximum,
+                topLabel: percent(maximum), bottomLabel: percent(0), ...(split ? {gutter: COMPACT_GUTTER} : {}),
+                describe: point => dateLabel(point.time, true) + (split ? '' : ' UTC') + ' · ' + percent(point.value, 1) + (split ? '' : ' usado')});
+        }
+        card.add_child(paragraph((split ? 'Porcentaje semanal usado por cuenta, con la misma escala y horas en UTC. ' : 'La escala se ajusta a lo observado. ')
+            + 'Los trazos continuos son muestras seguidas y los discontinuos, huecos sin observaciones.', 'ai-muted ai-tiny'));
     }
 
     _renderBalanceHistory(state) {
@@ -522,7 +807,7 @@ export default class ConsumoIA extends Extension {
         this._settingsSignal = 0;
         this._button?.destroy();
         for (const key of ['_button', '_monitor', '_history', '_settings', '_charts', '_body', '_tabs',
-            '_periodButtons', '_periodRow', '_panelCodex', '_panelDeepSeek', '_panelSeparator', '_updated', '_scroll',
+            '_periodButtons', '_periodRow', '_panelCodex', '_panelClaude', '_panelDeepSeek', '_panelStudio', '_panelStudioSeparator', '_panelSeparator', '_panelClaudeSeparator', '_updated', '_scroll',
             '_refreshButton', '_dashboard', '_connectDeepSeek'])
             this[key] = null;
     }

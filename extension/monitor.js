@@ -1,13 +1,18 @@
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
-import {fetchCodex, fetchDeepSeek, fetchCodexActivity} from './providers.js';
+import {fetchCodex, fetchClaude, fetchDeepSeek, fetchCodexActivity} from './providers.js';
 import {fetchDeepSeekSessions} from './sessions.js';
+import {fetchClaudeSessions} from './claude-sessions.js';
 
 export const REFRESH_TIMEOUT_MS = 25000;
 
+export const defaultProviders = {codex: fetchCodex, claude: fetchClaude, deepseek: fetchDeepSeek,
+    activity: fetchCodexActivity, sessions: fetchDeepSeekSessions, claudeSessions: fetchClaudeSessions};
+
+const refreshIntervalsMs = {studio: 3600000, claude: 300000, activity: 900000, sessions: 900000, claudeSessions: 900000};
+
 export class UsageMonitor {
-    constructor(onChange, providers = {codex: fetchCodex, deepseek: fetchDeepSeek, activity: fetchCodexActivity, sessions: fetchDeepSeekSessions},
-        timeoutMs = REFRESH_TIMEOUT_MS) {
+    constructor(onChange, providers = defaultProviders, timeoutMs = REFRESH_TIMEOUT_MS) {
         this.onChange = onChange;
         this.logger = console.error;
         this.timeoutMs = timeoutMs;
@@ -23,6 +28,11 @@ export class UsageMonitor {
         this.states[provider].enabled = enabled;
         if (!enabled)
             this.cancel(provider);
+    }
+
+    reset(provider) {
+        this.cancel(provider);
+        Object.assign(this.states[provider], {data: null, updatedAt: null, attemptedAt: null, error: null});
     }
 
     cancel(provider) {
@@ -73,7 +83,8 @@ export class UsageMonitor {
                 return;
             this.finish(provider, running, 'timeout');
         }
-        if (staleOnly && state.attemptedAt && Date.now() - state.attemptedAt < (['activity', 'sessions'].includes(provider) ? 900000 : 30000))
+        const refreshMs = refreshIntervalsMs[provider] ?? 30000;
+        if (staleOnly && state.attemptedAt && Date.now() - state.attemptedAt < refreshMs)
             return;
         const job = {cancellable: new Gio.Cancellable(), timeout: 0, deadline: Date.now() + this.timeoutMs, timedOut: false};
         this.jobs.set(provider, job);

@@ -2,6 +2,7 @@
 .ai-panel-group { spacing: 4px; }
 .ai-panel-letter { font-weight: 700; }
 .ai-panel-codex { color: #5bdcfa; }
+.ai-panel-claude { color: #e6a383; }
 .ai-panel-deepseek { color: #b4a0ff; }
 .ai-panel-value { font-weight: 600; }
 .ai-panel-error { color: #fbbf24; font-weight: 700; }
@@ -31,15 +32,21 @@
 .ai-body { spacing: 11px; padding: 0 12px 10px; }
 .ai-card { background-color: #1b2130; color: #edf3fc; border: 1px solid #303a50; border-radius: 13px; padding: 14px; spacing: 9px; }
 .ai-card-codex { border-top: 2px solid rgba(91, 220, 250, 0.55); }
+.ai-card-claude { border-top: 2px solid rgba(230, 163, 131, 0.6); }
 .ai-card-deepseek { border-top: 2px solid rgba(169, 146, 255, 0.6); }
 .ai-card-mixed { border-top: 2px solid rgba(130, 183, 250, 0.62); }
 .ai-provider { font-weight: 700; font-size: 1.02em; }
 .ai-codex { color: #5bdcfa; }
+.ai-claude { color: #e6a383; }
 .ai-deepseek { color: #b4a0ff; }
 .ai-mixed { color: #9db9ff; }
 .ai-badge { color: #a9b7cc; font-family: monospace; font-size: 0.67em; }
 .ai-row { spacing: 10px; }
 .ai-hero { font-weight: 700; font-size: 1.9em; }
+.ai-hero-compact { font-weight: 700; font-size: 1.45em; }
+.ai-columns { spacing: 10px; }
+.ai-column { spacing: 5px; }
+.ai-column-divided { border-left: 1px solid #303a50; padding-left: 10px; }
 .ai-meter { height: 8px; margin-top: 2px; margin-bottom: 3px; }
 .ai-stats { spacing: 10px; }
 .ai-stat { background-color: #151b27; border-radius: 8px; padding: 9px; spacing: 5px; }
@@ -49,3 +56,5 @@
 .ai-chart { height: 110px; border-radius: 7px; }
 .ai-chart:focus { box-shadow: inset 0 0 0 1px #5bdcfa; }
 .ai-chart-detail { color: #d3dfee; }
+.ai-studio { color: #97b9ff; }
+.ai-card-studio { border-top: 2px solid rgba(151, 185, 255, 0.6); }

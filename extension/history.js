@@ -3,36 +3,63 @@ import GLib from 'gi://GLib';
 import {weeklyWindow} from './model.js';
 
 export const SAMPLE_MS = 5 * 60000;
-export const RETENTION_MS = 30 * 86400000;
 
+// `claudeQuota` es la cuenta principal; las demás cuentas de Claude van en `claudeAccounts`.
 export function emptyHistory() {
-    return {version: 1, quota: [], balances: []};
+    return {version: 1, quota: [], claudeQuota: [], claudeAccounts: {}, balances: []};
+}
+
+function accountKey(id) {
+    return typeof id === 'string' && /^[A-Za-z0-9._-]+$/.test(id) && !['default', '__proto__'].includes(id);
+}
+
+export function claudeHistory(history, id) {
+    if (id === 'default')
+        return history.claudeQuota;
+    return Object.hasOwn(history.claudeAccounts ?? {}, id) ? history.claudeAccounts[id] : [];
 }
 
 export function normalizeHistory(value, now = Date.now()) {
     if (!value || value.version !== 1 || !Array.isArray(value.quota) || !Array.isArray(value.balances))
         throw new Error('invalid-history');
-    const recent = point => Number.isFinite(point?.time) && point.time > now - RETENTION_MS && point.time <= now;
-    const quota = value.quota.filter(point => recent(point) && Number.isFinite(point.used) && point.used >= 0
+    const validTime = point => Number.isFinite(point?.time) && point.time >= 0 && point.time <= now;
+    const cleanQuota = points => points.filter(point => validTime(point) && Number.isFinite(point.used) && point.used >= 0
         && (point.reset === null || Number.isFinite(point.reset)))
-        .map(({time, used, reset}) => ({time, used, reset})).sort((a, b) => a.time - b.time).slice(-9000);
-    const balances = value.balances.filter(point => recent(point) && /^[A-Z]{3}$/.test(point.currency)
+        .map(({time, used, reset}) => ({time, used, reset})).sort((a, b) => a.time - b.time);
+    const balances = value.balances.filter(point => validTime(point) && /^[A-Z]{3}$/.test(point.currency)
         && ['total', 'paid', 'promotional'].every(key => Number.isFinite(point[key])))
         .map(({time, currency, total, paid, promotional}) => ({time, currency, total, paid, promotional}))
-        .sort((a, b) => a.time - b.time).slice(-27000);
-    return {version: 1, quota, balances};
+        .sort((a, b) => a.time - b.time);
+    const claudeAccounts = {};
+    for (const [id, points] of Object.entries(value.claudeAccounts && typeof value.claudeAccounts === 'object' ? value.claudeAccounts : {})) {
+        if (accountKey(id) && Array.isArray(points))
+            claudeAccounts[id] = cleanQuota(points);
+    }
+    return {version: 1, quota: cleanQuota(value.quota),
+        claudeQuota: cleanQuota(Array.isArray(value.claudeQuota) ? value.claudeQuota : []), claudeAccounts, balances};
 }
 
 export function recordSample(history, provider, data, time = Date.now()) {
     const sameSlot = point => point && Math.floor(point.time / SAMPLE_MS) === Math.floor(time / SAMPLE_MS);
+    const sampleQuota = (samples, window) => {
+        if (!window || (sameSlot(samples.at(-1)) && samples.at(-1).reset === window.resetsAt))
+            return false;
+        samples.push({time, used: window.usedPercent, reset: window.resetsAt});
+        return true;
+    };
     if (provider === 'codex') {
-        const window = weeklyWindow(data);
-        if (!window)
-            return false;
-        const last = history.quota.at(-1);
-        if (sameSlot(last) && last.reset === window.resetsAt)
-            return false;
-        history.quota.push({time, used: window.usedPercent, reset: window.resetsAt});
+        return sampleQuota(history.quota, weeklyWindow(data));
+    } else if (provider === 'claude') {
+        let changed = false;
+        for (const account of data.accounts ?? [{id: 'default', windows: data.windows}]) {
+            // Una cuenta caída conserva su último dato: no es una muestra nueva.
+            if (account.error || !weeklyWindow(account) || (account.id !== 'default' && !accountKey(account.id)))
+                continue;
+            if (account.id !== 'default' && !Object.hasOwn(history.claudeAccounts ??= {}, account.id))
+                history.claudeAccounts[account.id] = [];
+            changed = sampleQuota(claudeHistory(history, account.id), weeklyWindow(account)) || changed;
+        }
+        return changed;
     } else if (provider === 'deepseek') {
         let changed = false;
         for (const balance of data.balances) {
@@ -42,15 +69,9 @@ export function recordSample(history, provider, data, time = Date.now()) {
                 changed = true;
             }
         }
-        if (!changed)
-            return false;
-    } else {
-        return false;
+        return changed;
     }
-    const cutoff = time - RETENTION_MS;
-    history.quota = history.quota.filter(point => point.time > cutoff).slice(-9000);
-    history.balances = history.balances.filter(point => point.time > cutoff).slice(-27000);
-    return true;
+    return false;
 }
 
 export class HistoryStore {
@@ -65,13 +86,6 @@ export class HistoryStore {
 
     async load() {
         try {
-            const info = await new Promise((resolve, reject) => {
-                this.file.query_info_async('standard::size', Gio.FileQueryInfoFlags.NONE, GLib.PRIORITY_DEFAULT, null, (_source, result) => {
-                    try { resolve(this.file.query_info_finish(result)); } catch (error) { reject(error); }
-                });
-            });
-            if (info.get_size() > 4 * 1024 * 1024)
-                throw new Error('history-too-large');
             const bytes = await new Promise((resolve, reject) => {
                 this.file.load_contents_async(null, (_source, result) => {
                     try { resolve(this.file.load_contents_finish(result)[1]); } catch (error) { reject(error); }

@@ -1,4 +1,4 @@
-import {normalizeCodex, normalizeDeepSeek, indicatorWindow, weeklyWindow, pace, countdown, money, balanceFlow,
+import {normalizeCodex, normalizeClaude, normalizeDeepSeek, indicatorWindow, weeklyWindow, pace, countdown, money, balanceFlow,
     quotaCeiling, seriesWindow, valueWindow, UsageError} from '../extension/model.js';
 
 let passed = 0;
@@ -24,6 +24,58 @@ const now = Date.parse('2026-09-10T12:00:00Z');
 const window = {usedPercent: 12, windowMinutes: 10080, resetsAt: new Date(now + 3.5 * 86400000).toISOString()};
 const codex = usage => normalizeCodex([{provider: 'codex', usage}]);
 const balance = (total = '12.34', currency = 'USD') => ({currency, total_balance: total, topped_up_balance: total, granted_balance: '0.00'});
+
+test('Claude conserva sus ventanas de sesión, semanal y por modelo', () => {
+    const data = normalizeClaude({five_hour: {utilization: 25, resets_at: window.resetsAt},
+        seven_day: {utilization: 10, resets_at: window.resetsAt},
+        seven_day_sonnet: {utilization: 5, resets_at: null}, seven_day_opus: null});
+    assert(data.windows.length === 3);
+    assert(data.windows.find(item => item.id === 'five_hour').remaining === 75);
+    assert(data.windows.find(item => item.id === 'five_hour').windowMinutes === 300);
+    assert(weeklyWindow(data).remaining === 90);
+    assert(data.windows[2].title === 'Semanal · Sonnet' && data.windows[2].resetsAt === null);
+});
+test('Claude muestra Fable desde limits aunque no sea el límite activo', () => {
+    const data = normalizeClaude({seven_day: {utilization: 57, resets_at: window.resetsAt},
+        five_hour: {utilization: 100, resets_at: window.resetsAt},
+        limits: [{kind: 'weekly_scoped', group: 'weekly', percent: 97,
+            resets_at: window.resetsAt, scope: {model: {id: null, display_name: 'Fable'}, surface: null}, is_active: false}]});
+    const fable = data.windows.find(item => item.title === 'Semanal · Fable');
+    assert(fable?.remaining === 3 && fable.usedPercent === 97);
+    assert(fable.windowMinutes === 10080 && fable.resetsAt === Date.parse(window.resetsAt));
+    assert(weeklyWindow(data).remaining === 43 && data.windows.length === 3);
+});
+test('Los límites por modelo no duplican cuotas antiguas ni se convierten en la semanal general', () => {
+    const limit = {kind: 'weekly_scoped', percent: 0, scope: {model: {display_name: 'Sonnet'}}};
+    const data = normalizeClaude({seven_day: null, seven_day_sonnet: {utilization: 0},
+        limits: [limit, {kind: 'session', percent: 100}, {kind: 'weekly_all', percent: 57},
+            {kind: 'weekly_scoped', percent: 20, scope: null}]});
+    assert(data.windows.length === 1 && data.windows[0].remaining === 100);
+    assert(weeklyWindow(data) === null);
+    const scopedOnly = normalizeClaude({seven_day: null, limits: [limit]});
+    assert(scopedOnly.windows.length === 1 && weeklyWindow(scopedOnly) === null);
+});
+test('Fable valida el consumo y distingue cero restante de cuota ausente', () => {
+    const scoped = percent => normalizeClaude({seven_day: null,
+        limits: [{kind: 'weekly_scoped', percent, scope: {model: {display_name: 'Fable'}}}]});
+    assert(scoped(0).windows[0].remaining === 100);
+    assert(scoped(120).windows[0].remaining === 0);
+    assert(scoped(97).windows[0].resetsAt === null);
+    for (const percent of [null, '97', -1, NaN, Infinity])
+        rejects(() => scoped(percent));
+    assert(normalizeClaude({seven_day: null, limits: null}).windows.length === 0);
+});
+test('Claude distingue cuota ausente de cero y rechaza porcentajes inválidos', () => {
+    const data = normalizeClaude({five_hour: {utilization: 0, resets_at: null}, seven_day: null});
+    assert(data.windows[0].remaining === 100 && weeklyWindow(data) === null);
+    assert(normalizeClaude({five_hour: null, seven_day: null}).windows.length === 0);
+    for (const utilization of [null, '25', -1, NaN, Infinity])
+        rejects(() => normalizeClaude({seven_day: {utilization}}));
+    assert(weeklyWindow(normalizeClaude({five_hour: null, seven_day_sonnet: {utilization: 5}})) === null);
+    rejects(() => normalizeClaude(null));
+    rejects(() => normalizeClaude({error: {type: 'authentication_error'}}));
+    assert(normalizeClaude({seven_day: {utilization: 120}}).windows[0].remaining === 0);
+});
 
 test('La ventana principal ausente no se convierte en cuota cero', () => {
     const data = codex({primary: null, secondary: window});

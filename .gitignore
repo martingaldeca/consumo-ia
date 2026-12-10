@@ -1,10 +1,16 @@
 # Local extension state and private credentials
 history.json
+sessions.json
+claude-sessions*.json
+auth.json
+.credentials.json
+application_default_credentials.json
 .env
 .env.*
 *.log
 
 # GNOME and editor artifacts
+gschemas.compiled
 .directory
 .DS_Store
 .vscode/
