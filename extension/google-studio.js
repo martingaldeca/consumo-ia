@@ -19,6 +19,39 @@ export function prepaidReading(saved, config) {
     return {amount, currency: saved.currency, time};
 }
 
+function prepaidHistoryKey({project, account}) {
+    return GLib.compute_checksum_for_string(GLib.ChecksumType.SHA256, JSON.stringify([project, account ?? '']), -1);
+}
+
+function withPrepaidReading(entries, reading) {
+    if (!reading)
+        return entries;
+    const {time, amount, currency} = reading;
+    const others = entries.filter(([stamp, , unit]) => stamp !== time || unit !== currency);
+    return [...others, [time, amount, currency]].sort(([a], [b]) => a - b);
+}
+
+export function prepaidHistory(settings, config) {
+    const current = prepaidReading(settings.get_value('studio-prepay').deepUnpack(), config);
+    const archive = settings.get_value('studio-prepay-history').deepUnpack();
+    return withPrepaidReading(archive[prepaidHistoryKey(config)] ?? [], current)
+        .map(([time, amount, currency]) => ({time, amount, currency}));
+}
+
+// Archive the previous reading before replacing it, including when GNOME Shell is inactive.
+export function savePrepaidReading(settings, saved) {
+    const previous = settings.get_value('studio-prepay').deepUnpack();
+    const reading = prepaidReading(previous, previous);
+    if (reading) {
+        const archive = settings.get_value('studio-prepay-history').deepUnpack();
+        const key = prepaidHistoryKey(previous);
+        archive[key] = withPrepaidReading(archive[key] ?? [], reading);
+        if (!settings.set_value('studio-prepay-history', new GLib.Variant('a{sa(xds)}', archive)))
+            return false;
+    }
+    return settings.set_value('studio-prepay', new GLib.Variant('a{ss}', saved));
+}
+
 export function billingQuery({project, table}) {
     if (!studioSpendUrl(project))
         throw new UsageError('studioProject');

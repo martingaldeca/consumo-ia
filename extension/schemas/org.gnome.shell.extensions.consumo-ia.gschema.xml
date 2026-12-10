@@ -7,6 +7,7 @@
     <key name="show-studio" type="b"><default>false</default></key>
     <key name="studio-config" type="a{ss}"><default>{}</default></key>
     <key name="studio-prepay" type="a{ss}"><default>{}</default></key>
+    <key name="studio-prepay-history" type="a{sa(xds)}"><default>{}</default></key>
     <key name="studio-last-reading" type="s"><default>''</default></key>
     <key name="indicator-mode" type="s"><choices><choice value="both"/><choice value="codex"/><choice value="claude"/><choice value="deepseek"/><choice value="studio"/><choice value="icon"/></choices><default>'both'</default></key>
     <key name="refresh-seconds" type="i"><range min="30" max="300"/><default>30</default></key>

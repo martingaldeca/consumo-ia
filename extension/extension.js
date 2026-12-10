@@ -7,7 +7,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
-import {fetchStudioSpend, prepaidReading, readStudioSnapshot, studioSpendUrl} from './google-studio.js';
+import {fetchStudioSpend, prepaidHistory, prepaidReading, readStudioSnapshot, studioSpendUrl} from './google-studio.js';
 import {fetchStudioTokens, fetchStudioActivity} from './google-usage.js';
 import {UsageMonitor, defaultProviders} from './monitor.js';
 import {HistoryStore, claudeHistory} from './history.js';
@@ -129,7 +129,7 @@ export default class ConsumoIA extends Extension {
         this._settingsSignal = this._settings.connect('changed', (_settings, key) => {
             if (key === 'executor-backup' || key === 'studio-last-reading')
                 return;
-            if (key === 'studio-prepay') {
+            if (key === 'studio-prepay' || key === 'studio-prepay-history') {
                 this._render();
                 return;
             }
@@ -370,8 +370,10 @@ export default class ConsumoIA extends Extension {
                 this._renderQuotaHistory('claude');
             if (deepseek.enabled)
                 this._renderBalanceHistory(deepseek);
-            if (studio.enabled)
+            if (studio.enabled) {
+                this._renderStudioBalanceHistory(config);
                 this._renderStudioActivity(studioActivity);
+            }
             if (this._history.error)
                 this._body.add_child(paragraph(this._history.error, 'ai-warning ai-small'));
         }
@@ -822,6 +824,30 @@ export default class ConsumoIA extends Extension {
             + 'Los trazos continuos son muestras seguidas y los discontinuos, huecos sin observaciones.', 'ai-muted ai-tiny'));
     }
 
+    _addBalanceChart(card, id, points, period, currency, color) {
+        const {minimum, maximum} = valueWindow(points.length ? points.map(point => point.value) : [0]);
+        this._addChart(card, id, {...seriesWindow(points, period), points, color, minimum, maximum,
+            topLabel: money(maximum, currency, true), bottomLabel: money(minimum, currency, true), fill: false,
+            describe: point => dateLabel(point.time, true) + ' UTC · ' + money(point.value, currency)});
+    }
+
+    _renderStudioBalanceHistory(config) {
+        const period = periodStart(this._days);
+        const samples = prepaidHistory(this._settings, config).filter(point => point.time >= period);
+        if (!samples.length) {
+            const card = this._card('Evolución de saldo', 'GOOGLE AI STUDIO', 'studio');
+            card.add_child(paragraph('Sin lecturas de prepago en este período.', 'ai-muted ai-small'));
+            return;
+        }
+        for (const currency of new Set(samples.map(point => point.currency))) {
+            const card = this._card('Evolución de saldo', 'GOOGLE AI STUDIO · ' + currency, 'studio');
+            const points = samples.filter(point => point.currency === currency).map(({time, amount}) => ({time, value: amount}));
+            this._addBalanceChart(card, 'studio-balance-' + currency, points, period, currency, COLORS.studio);
+            card.add_child(paragraph(points.length === 1 ? 'Una lectura de prepago en este período.' :
+                'Saldo de prepago en cada lectura de Facturación.', 'ai-muted ai-tiny'));
+        }
+    }
+
     _renderBalanceHistory(state) {
         const period = periodStart(this._days);
         const samples = this._history.data.balances.filter(point => point.time >= period);
@@ -829,11 +855,7 @@ export default class ConsumoIA extends Extension {
         for (const currency of currencies.length ? currencies : ['USD']) {
             const card = this._card('Evolución de saldo', 'DEEPSEEK · ' + currency, 'deepseek');
             const points = samples.filter(point => point.currency === currency).map(point => ({...point, value: point.total}));
-            const {minimum, maximum} = valueWindow(points.length ? points.map(point => point.value) : [0]);
-            this._addChart(card, 'balance-' + currency, {...seriesWindow(points, period), points, color: COLORS.deepseek, minimum, maximum,
-                topLabel: money(maximum, currency, true), bottomLabel: money(minimum, currency, true),
-                fill: false,
-                describe: point => dateLabel(point.time, true) + ' UTC · ' + money(point.value, currency)});
+            this._addBalanceChart(card, 'balance-' + currency, points, period, currency, COLORS.deepseek);
             card.add_child(paragraph('Registrado desde esta actualización. Las variaciones pueden incluir consumo y recargas.', 'ai-muted ai-tiny'));
             this._stateNote(card, state);
         }

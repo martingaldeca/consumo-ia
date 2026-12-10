@@ -1,5 +1,6 @@
+import GLib from 'gi://GLib';
 import {addMetricPoints, studioTokenTotals} from '../extension/google-usage.js';
-import {billingQuery, parseStudioSpend, prepaidReading, readStudioSnapshot, studioSpendUrl} from '../extension/google-studio.js';
+import {billingQuery, parseStudioSpend, prepaidHistory, prepaidReading, savePrepaidReading, readStudioSnapshot, studioSpendUrl} from '../extension/google-studio.js';
 
 function assert(value) {
     if (!value)
@@ -54,3 +55,20 @@ assert(prepaidReading({...reading, amount: '-1.25'}, config).amount === -1.25);
 for (const key of ['project', 'account', 'amount', 'currency', 'date'])
     assert(prepaidReading({...reading, [key]: '?'}, config) === null);
 print('✓ Métricas UTC, acumulado de entrada y salida, ceros y aislamiento del prepago.');
+
+const savedSettings = new Map([
+    ['studio-prepay', new GLib.Variant('a{ss}', reading)],
+    ['studio-prepay-history', new GLib.Variant('a{sa(xds)}', {})],
+]);
+const settings = {get_value: key => savedSettings.get(key), set_value: (key, value) => savedSettings.set(key, value)};
+const later = {...reading, date: '2026-04-06T09:00:00Z', amount: '15.20'};
+assert(prepaidHistory(settings, config).length === 1);
+assert(savePrepaidReading(settings, later));
+assert(savePrepaidReading(settings, later));
+assert(prepaidHistory(settings, config).map(p => p.amount).join() === '0,15.2');
+assert(savePrepaidReading(settings, {...later, currency: 'USD', amount: '-1'}));
+assert(prepaidHistory(settings, config).map(p => p.currency).join() === 'EUR,EUR,USD');
+assert(savePrepaidReading(settings, {...later, account: 'other@example.com'}));
+assert(prepaidHistory(settings, config).length === 3);
+assert(prepaidHistory(settings, {...config, project: 'second-project'}).length === 0);
+print('✓ El histórico conserva la lectura anterior, elimina duplicados y aísla cuentas, proyectos y monedas.');

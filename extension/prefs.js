@@ -5,7 +5,7 @@ import Gtk from 'gi://Gtk';
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 import {errorMessage, money, UsageError} from './model.js';
 import {fetchDeepSeek, resolveDeepSeekToken, storeToken} from './providers.js';
-import {billingQuery, prepaidReading, studioSpendUrl} from './google-studio.js';
+import {billingQuery, prepaidReading, savePrepaidReading, studioSpendUrl} from './google-studio.js';
 
 function addStudioSettings(page, settings, window) {
     const group = new Adw.PreferencesGroup({title: 'Google AI Studio',
@@ -70,8 +70,8 @@ function addPrepaidSettings(page, settings, window) {
             window.add_toast(new Adw.Toast({title: 'Introduce un importe y una moneda de tres letras.'}));
             return;
         }
-        settings.set_value('studio-prepay', new GLib.Variant('a{ss}', saved));
-        window.add_toast(new Adw.Toast({title: 'Saldo de prepago registrado'}));
+        const stored = savePrepaidReading(settings, saved);
+        window.add_toast(new Adw.Toast({title: stored ? 'Saldo de prepago registrado' : 'No se pudo guardar la lectura de saldo'}));
     });
 }
 
