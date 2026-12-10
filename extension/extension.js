@@ -416,7 +416,6 @@ export default class ConsumoIA extends Extension {
         panel.letter.text = 'G';
         panel.value.text = studioReading?.balances.map(item => money(item.monthlyCost, item.currency, true)).join(' / ') || '—';
         panel.split.visible = panel.extra.visible = Boolean(prepaid);
-        panel.split.text = 'saldo';
         panel.extra.text = prepaid ? money(prepaid.amount, prepaid.currency, true) : '';
         panel.warning.text = studio.error || studioReading?.source === 'capture' ? '!' : '';
         this._panelStudioSeparator.visible = panel.box.visible && parts.length > 0;
