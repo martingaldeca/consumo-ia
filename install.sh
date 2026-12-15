@@ -9,10 +9,15 @@ codex_binary="$HOME/.local/bin/codex"
 executor_enabled=false
 
 glib-compile-schemas --strict --dry-run "$project_dir/extension/schemas"
-for suite in model monitor migration activity history series sessions claude claude-sessions deepseek google-studio; do
+for suite in model monitor migration activity history series sessions claude claude-sessions deepseek google-studio studio-bridge; do
     gjs -m "$project_dir/tests/$suite.test.js"
 done
 gjs -m "$project_dir/tests/codexbar-cli.test.js"
+python3 "$project_dir/tests/studio-native-host.test.py"
+if command -v node >/dev/null; then
+    node "$project_dir/tests/studio-browser.test.mjs"
+    node "$project_dir/tests/studio-spend.test.mjs"
+fi
 
 restore_extensions() {
     if "$executor_enabled"; then
@@ -31,11 +36,13 @@ if gnome-extensions list --enabled | grep -Fxq 'executor@raujonas.github.io'; th
 fi
 
 install -d "$extension_dir/schemas"
-for filename in metadata.json extension.js model.js providers.js monitor.js history.js series.js sessions.js claude-sessions.js google-studio.js google-usage.js charts.js migration.js prefs.js stylesheet.css; do
+for filename in metadata.json extension.js model.js providers.js monitor.js history.js series.js sessions.js claude-sessions.js google-studio.js google-usage.js studio-bridge.js charts.js migration.js prefs.js stylesheet.css; do
     install -m 644 "$project_dir/extension/$filename" "$extension_dir/$filename"
 done
 install -m 644 "$project_dir/extension/schemas/org.gnome.shell.extensions.consumo-ia.gschema.xml" "$extension_dir/schemas/"
 glib-compile-schemas --strict "$extension_dir/schemas"
+install -m 755 "$project_dir/extension/studio-native-host.js" "$extension_dir/studio-native-host.js"
+python3 "$project_dir/tools/install-studio-browser.py" "$project_dir" "$extension_dir"
 
 if [[ -x "$codexbar_binary" ]] && ! grep -q 'Consumo IA CodexBar compatibility adapter' "$codexbar_binary"; then
     if [[ ! -e "$codexbar_waybar_binary" ]]; then

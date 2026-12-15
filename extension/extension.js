@@ -7,7 +7,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PanelMenu from 'resource:///org/gnome/shell/ui/panelMenu.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
-import {fetchStudioSpend, prepaidHistory, prepaidReading, readStudioSnapshot, studioSpendUrl} from './google-studio.js';
+import {fetchStudioSpend, prepaidHistory, prepaidNotice, prepaidReading, readStudioSnapshot, studioBillingUrl, studioSpendNotice, studioSpendUrl} from './google-studio.js';
 import {fetchStudioTokens, fetchStudioActivity} from './google-usage.js';
 import {UsageMonitor, defaultProviders} from './monitor.js';
 import {HistoryStore, claudeHistory} from './history.js';
@@ -127,9 +127,9 @@ export default class ConsumoIA extends Extension {
         }, {...defaultProviders, studio: studioProvider(fetchStudioSpend), studioTokens: studioProvider(fetchStudioTokens),
             studioActivity: studioProvider(fetchStudioActivity)});
         this._settingsSignal = this._settings.connect('changed', (_settings, key) => {
-            if (key === 'executor-backup' || key === 'studio-last-reading')
+            if (key === 'executor-backup')
                 return;
-            if (key === 'studio-prepay' || key === 'studio-prepay-history') {
+            if (['studio-prepay', 'studio-prepay-history', 'studio-prepay-status', 'studio-spend-status', 'studio-last-reading'].includes(key)) {
                 this._render();
                 return;
             }
@@ -228,8 +228,11 @@ export default class ConsumoIA extends Extension {
     }
 
     _configure() {
-        for (const provider of ['codex', 'claude', 'deepseek', 'studio'])
+        for (const provider of ['codex', 'claude', 'deepseek'])
             this._monitor.setEnabled(provider, this._settings.get_boolean('show-' + provider));
+        const config = this._settings.get_value('studio-config').deepUnpack();
+        const browserSpend = !config.table && studioBillingUrl(config.billing);
+        this._monitor.setEnabled('studio', this._settings.get_boolean('show-studio') && !browserSpend);
         for (const id of ['studioTokens', 'studioActivity'])
             this._monitor.setEnabled(id, this._settings.get_boolean('show-studio'));
         this._monitor.setEnabled('activity', this._settings.get_boolean('show-codex'));
@@ -306,13 +309,16 @@ export default class ConsumoIA extends Extension {
     _render() {
         if (!this._alive)
             return;
-        const {codex, claude, deepseek, studio, studioTokens, studioActivity, activity, sessions, claudeSessions} = this._monitor.states;
+        const {codex, claude, deepseek, studio: studioState, studioTokens, studioActivity, activity, sessions, claudeSessions} = this._monitor.states;
+        const studio = {...studioState, enabled: this._settings.get_boolean('show-studio')};
         const mode = this._settings.get_string('indicator-mode');
         const config = this._settings.get_value('studio-config').deepUnpack();
         const studioReading = studio.data ?? (studio.enabled
             ? readStudioSnapshot(this._settings.get_string('studio-last-reading'), config) : null);
         const prepaid = prepaidReading(this._settings.get_value('studio-prepay').deepUnpack(), config);
-        this._renderIndicator(codex, claude, deepseek, studio, studioReading, prepaid, mode);
+        const balanceNotice = prepaidNotice(config, prepaid, this._settings.get_value('studio-prepay-status').deepUnpack());
+        const spendNotice = studioSpendNotice(config, studioReading, this._settings.get_value('studio-spend-status').deepUnpack());
+        this._renderIndicator(codex, claude, deepseek, studio, studioReading, prepaid, balanceNotice, spendNotice, mode);
         const states = Object.values(this._monitor.states).filter(state => state.enabled);
         const busy = states.some(state => state.refreshing);
         const timestamps = [codex, claude, deepseek, studio, studioTokens, studioActivity].filter(state => state.enabled).map(state => state.updatedAt).filter(Boolean);
@@ -341,7 +347,7 @@ export default class ConsumoIA extends Extension {
             if (deepseek.enabled)
                 this._renderDeepSeek(deepseek, sessions);
             if (studio.enabled)
-                this._renderStudio(studio, studioReading, config, prepaid);
+                this._renderStudio(studio, studioReading, config, prepaid, balanceNotice, spendNotice);
         } else if (this._tab === 'tokens') {
             const sources = [
                 {id: 'codex', title: 'Codex', state: activity},
@@ -384,7 +390,7 @@ export default class ConsumoIA extends Extension {
         }
     }
 
-    _renderIndicator(codex, claude, deepseek, studio, studioReading, prepaid, mode) {
+    _renderIndicator(codex, claude, deepseek, studio, studioReading, prepaid, balanceNotice, spendNotice, mode) {
         const parts = [];
         const balance = deepseek.data?.balances[0] ?? null;
         for (const [id, title, letter, state, panel] of [
@@ -419,7 +425,7 @@ export default class ConsumoIA extends Extension {
         panel.value.text = studioReading?.balances.map(item => money(item.monthlyCost, item.currency, true)).join(' / ') || '—';
         panel.split.visible = panel.extra.visible = Boolean(prepaid);
         panel.extra.text = prepaid ? money(prepaid.amount, prepaid.currency, true) : '';
-        panel.warning.text = studio.error || studioReading?.source === 'capture' ? '!' : '';
+        panel.warning.text = studio.error || studioReading?.source === 'capture' || balanceNotice || spendNotice ? '!' : '';
         this._panelStudioSeparator.visible = panel.box.visible && parts.length > 0;
         if (panel.box.visible)
             parts.push('Google AI Studio, gasto del mes ' + panel.value.text + (prepaid ? ', último saldo registrado ' + panel.extra.text : ''));
@@ -584,14 +590,19 @@ export default class ConsumoIA extends Extension {
         this._stateNote(card, state);
     }
 
-    _renderStudio(state, reading, {project}, prepaid) {
+    _renderStudio(state, reading, {project, billing, table}, prepaid, balanceNotice, spendNotice) {
         const card = this._card('Google AI Studio', 'GEMINI API', 'studio');
         const url = studioSpendUrl(project);
         if (url)
             card.add_child(label(project, 'ai-muted ai-small'));
-        card.add_child(row(label('Saldo de prepago registrado', 'ai-muted ai-small'),
+        card.add_child(row(label('Último saldo de prepago', 'ai-muted ai-small'),
             label(prepaid ? money(prepaid.amount, prepaid.currency) : '—', 'ai-studio ai-mono')));
-        card.add_child(label(prepaid ? 'Lectura de Facturación · ' + localDateLabel(prepaid.time) : 'Registra el crédito disponible en Ajustes.', 'ai-muted ai-tiny'));
+        if (prepaid) {
+            const source = prepaid.source === 'browser' ? 'Leído en Facturación' : 'Lectura manual de Facturación';
+            card.add_child(label(source + ' · ' + localDateLabel(prepaid.time), 'ai-muted ai-tiny'));
+        }
+        if (balanceNotice)
+            card.add_child(paragraph(balanceNotice, 'ai-warning ai-small'));
         for (const item of reading?.balances ?? []) {
             card.add_child(row(label('Gasto del mes · antes de créditos', 'ai-muted ai-small'),
                 label(money(item.monthlyCost, item.currency), 'ai-studio ai-mono')));
@@ -602,13 +613,19 @@ export default class ConsumoIA extends Extension {
         if (reading && !reading.balances.length)
             card.add_child(paragraph('Sin cargos de Gemini registrados en la exportación para este período.', 'ai-muted ai-small'));
         if (reading?.time) {
-            const origin = reading.source === 'capture' ? 'Captura de AI Studio' : 'Última lectura guardada';
+            const origin = reading.source === 'browser' ? 'Leído en Gasto' :
+                reading.source === 'capture' ? 'Captura de AI Studio' : 'Última lectura guardada';
             card.add_child(label(origin + ' · ' + localDateLabel(reading.time), 'ai-muted ai-small'));
         }
-        this._stateNote(card, state);
+        if (!table && studioBillingUrl(billing)) {
+            if (spendNotice)
+                card.add_child(paragraph(spendNotice, 'ai-warning ai-small'));
+        } else {
+            this._stateNote(card, state);
+        }
         if (url)
             card.add_child(action('Abrir gasto en AI Studio', () => openDashboard(url)));
-        card.add_child(action('Ver saldo en Facturación', () => openDashboard('https://aistudio.google.com/billing')));
+        card.add_child(action('Ver saldo en Facturación', () => openDashboard(studioBillingUrl(billing) ?? 'https://aistudio.google.com/billing')));
     }
 
     _renderDeepSeek(state, sessions) {

@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "Consumo IA · Gemini",
+  "version": "1.2.0",
+  "description": "Registra el saldo y el gasto de Gemini al visitar Google AI Studio.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAzUbW4PCKsWODwxF18GcSM7xmqMowHLYKCzVTEXzg3r2KfrW49MwPU1rUXh9cvbsZdzRjPmQji7svmBuDJ7fW3sYNEwZgfMLx9qZepQ8+BgmQV3eWETQW9y3p5ndDAogfbjD48ggoqIcSGQkLFM2lsEepJ+AAWGPGD0YoXRoaIUtboTQBFMXuHD6Gtg9D8IHlZ/Op1aXPq6befiAzgMqi1QlTtBvymJou4RhnHVyubuNcP1oCF2XW9CAaKJ0wwXSmQHEDskZfToudsmGuKrZnZ0hCqh81oCtGdcCQz3/mgxcWIPBEaPEIJpIWReJdbp69dTNYe5PGFfXmdpjbOolZewIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://aistudio.google.com/*",
+    "https://payments.google.com/*"
+  ],
+  "background": {
+    "service_worker": "background.mjs",
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Consumo IA · Leer la página actual de Facturación o Gasto"
+  }
+}

@@ -5,32 +5,36 @@ import Gtk from 'gi://Gtk';
 import {ExtensionPreferences} from 'resource:///org/gnome/Shell/Extensions/js/extensions/prefs.js';
 import {errorMessage, money, UsageError} from './model.js';
 import {fetchDeepSeek, resolveDeepSeekToken, storeToken} from './providers.js';
-import {billingQuery, prepaidReading, savePrepaidReading, studioSpendUrl} from './google-studio.js';
+import {billingQuery, prepaidNotice, prepaidReading, savePrepaidReading, saveStudioConfig, studioBillingUrl, studioSpendUrl} from './google-studio.js';
 
 function addStudioSettings(page, settings, window) {
     const group = new Adw.PreferencesGroup({title: 'Google AI Studio',
-        description: 'Cloud Monitoring publica la actividad y los tokens del proyecto. El gasto usa la exportación de Cloud Billing a BigQuery.'});
+        description: 'Chrome lee el saldo y el gasto cuando visitas AI Studio. Cloud Monitoring publica la actividad y los tokens. BigQuery permite consultar el gasto en segundo plano.'});
     page.add(group);
     const config = settings.get_value('studio-config').deepUnpack();
     const fields = {};
     for (const [key, title] of [['project', 'ID del proyecto de AI Studio'], ['account', 'Correo de gcloud (opcional)'],
-        ['table', 'Tabla de facturación (proyecto.dataset.tabla)']]) {
+        ['billing', 'ID de la cuenta de facturación'], ['table', 'Tabla de facturación (proyecto.dataset.tabla)']]) {
         fields[key] = new Adw.EntryRow({title, text: config[key] ?? ''});
         group.add(fields[key]);
     }
     const row = new Adw.ActionRow({title: 'Aplicar configuración',
-        subtitle: 'El proyecto y la sesión de gcloud permiten leer las métricas. La tabla es opcional para consultar el gasto.'});
+        subtitle: 'El ID de facturación vincula la cuenta con el complemento de Chrome. La tabla de BigQuery es opcional.'});
     const save = new Gtk.Button({label: 'Guardar', valign: Gtk.Align.CENTER});
     row.add_suffix(save);
     group.add(row);
     save.connect('clicked', () => {
         const values = Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.text.trim()]));
+        values.billing = values.billing.toUpperCase();
         try {
             if (values.table)
                 billingQuery(values);
             else if (!studioSpendUrl(values.project))
                 throw new UsageError('studioProject');
-            settings.set_value('studio-config', new GLib.Variant('a{ss}', values));
+            if (values.billing && !studioBillingUrl(values.billing))
+                throw new UsageError('studioBillingAccount');
+            if (!saveStudioConfig(settings, values))
+                throw new UsageError('unavailable');
             settings.set_boolean('show-studio', true);
             window.add_toast(new Adw.Toast({title: 'Proyecto de Google AI Studio guardado'}));
         } catch (error) {
@@ -41,7 +45,7 @@ function addStudioSettings(page, settings, window) {
 
 function addPrepaidSettings(page, settings, window) {
     const group = new Adw.PreferencesGroup({title: 'Prepago de Google AI Studio',
-        description: 'Registra el crédito disponible que muestra Google en Facturación para la cuenta del proyecto guardado.'});
+        description: 'El complemento de Chrome lee el crédito disponible al visitar Facturación. También puedes registrar una lectura manual.'});
     page.add(group);
     const amount = new Adw.EntryRow({title: 'Crédito disponible'});
     const currency = new Adw.EntryRow({title: 'Moneda (EUR, USD…)'});
@@ -56,16 +60,18 @@ function addPrepaidSettings(page, settings, window) {
         const saved = prepaidReading(settings.get_value('studio-prepay').deepUnpack(), config);
         amount.text = saved ? String(saved.amount).replace('.', ',') : '';
         currency.text = saved?.currency ?? 'EUR';
-        row.subtitle = saved ? config.project + ' · ' + new Date(saved.time).toLocaleString('es-ES') : config.project ?? 'Guarda primero el proyecto.';
+        const notice = prepaidNotice(config, saved, settings.get_value('studio-prepay-status').deepUnpack());
+        row.subtitle = [saved ? (saved.source === 'browser' ? 'Automática' : 'Manual') + ' · ' + new Date(saved.time).toLocaleString('es-ES') :
+            config.project ?? 'Guarda primero el proyecto.', notice].filter(Boolean).join('\n');
         save.sensitive = Boolean(studioSpendUrl(config.project));
     };
     refresh();
-    const signals = ['studio-config', 'studio-prepay'].map(key => settings.connect('changed::' + key, refresh));
+    const signals = ['studio-config', 'studio-prepay', 'studio-prepay-status'].map(key => settings.connect('changed::' + key, refresh));
     window.connect('close-request', () => { signals.forEach(id => settings.disconnect(id)); return false; });
     save.connect('clicked', () => {
-        const {project, account} = settings.get_value('studio-config').deepUnpack();
-        const saved = {project, account: account ?? '', amount: amount.text.trim().replace(',', '.'),
-            currency: currency.text.trim().toUpperCase(), date: new Date().toISOString()};
+        const {project, account, billing} = settings.get_value('studio-config').deepUnpack();
+        const saved = {project, account: account ?? '', billing: billing ?? '', amount: amount.text.trim().replace(',', '.'),
+            currency: currency.text.trim().toUpperCase(), date: new Date().toISOString(), source: 'manual'};
         if (!prepaidReading(saved, saved)) {
             window.add_toast(new Adw.Toast({title: 'Introduce un importe y una moneda de tres letras.'}));
             return;

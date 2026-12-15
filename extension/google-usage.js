@@ -13,13 +13,10 @@ const inputs = ['free_tier', 'paid_tier', 'paid_tier_2', 'paid_tier_3'].map(tier
     'metric.type="' + gemini + 'quota/generate_content_' + tier + '_input_token_count/usage" ' +
     'AND metric.labels.limit_name = monitoring.regex.full_match(".*PerMinute(-.*)?")');
 
-async function accessToken(account, cancellable) {
-    if (!GLib.find_program_in_path('gcloud'))
-        throw new UsageError('studioGcloud');
-    const argv = ['gcloud', 'auth', 'print-access-token', '--quiet'];
-    if (account)
-        argv.push('--account=' + account);
-    const process = Gio.Subprocess.new(argv, Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
+async function gcloudToken(args, cancellable) {
+    cancellable.set_error_if_cancelled();
+    const process = Gio.Subprocess.new(['gcloud', 'auth', ...args, '--quiet'],
+        Gio.SubprocessFlags.STDOUT_PIPE | Gio.SubprocessFlags.STDERR_SILENCE);
     const id = cancellable.connect(() => process.force_exit());
     try {
         const stdout = await new Promise((resolve, reject) => {
@@ -36,19 +33,45 @@ async function accessToken(account, cancellable) {
     }
 }
 
-async function getPage(session, url, params, token, project, cancellable) {
-    const message = Soup.Message.new_from_encoded_form('GET', url, Soup.form_encode_hash(params));
+async function authenticatedJson(session, message, token, cancellable) {
     message.set_flags(Soup.MessageFlags.NO_REDIRECT);
     message.request_headers.append('Authorization', 'Bearer ' + token);
-    message.request_headers.append('x-goog-user-project', project);
     const bytes = await new Promise((resolve, reject) => {
         session.send_and_read_async(message, GLib.PRIORITY_DEFAULT, cancellable, (_source, result) => {
             try { resolve(session.send_and_read_finish(result)); } catch (error) { reject(error); }
         });
     });
-    let payload;
-    try { payload = JSON.parse(new TextDecoder().decode(bytes.get_data())); }
+    try { return JSON.parse(new TextDecoder().decode(bytes.get_data())); }
     catch (_error) { throw new UsageError('invalid'); }
+}
+
+async function accessToken(account, session, cancellable) {
+    if (!GLib.find_program_in_path('gcloud'))
+        throw new UsageError('studioGcloud');
+    const args = ['print-access-token'];
+    if (account)
+        args.push('--account=' + account);
+    try {
+        return await gcloudToken(args, cancellable);
+    } catch (error) {
+        if (error.code !== 'studioAuth' || !account || cancellable.is_cancelled())
+            throw error;
+    }
+
+    // Application Default Credentials are independent of the CLI login. Verify their identity
+    // before using them for a connection explicitly scoped to a Google account.
+    const token = await gcloudToken(['application-default', 'print-access-token'], cancellable);
+    const userInfo = Soup.Message.new('GET', 'https://www.googleapis.com/oauth2/v2/userinfo');
+    const identity = await authenticatedJson(session, userInfo, token, cancellable);
+    if (userInfo.status_code !== 200 || typeof identity?.email !== 'string' || identity.email.toLowerCase() !== account.toLowerCase())
+        throw new UsageError('studioAuth');
+    return token;
+}
+
+async function getPage(session, url, params, token, project, cancellable) {
+    const message = Soup.Message.new_from_encoded_form('GET', url, Soup.form_encode_hash(params));
+    message.request_headers.append('x-goog-user-project', project);
+    const payload = await authenticatedJson(session, message, token, cancellable);
     if (message.status_code === 401)
         throw new UsageError('studioAuth');
     if (message.status_code === 403)
@@ -80,15 +103,16 @@ export function addMetricPoints(totals, series) {
 async function readMetrics(config, cancellable, filters) {
     if (!studioSpendUrl(config.project))
         throw new UsageError('studioProject');
-    const token = await accessToken(config.account, cancellable);
     const session = new Soup.Session({timeout: 15});
     const url = 'https://monitoring.googleapis.com/v3/projects/' + config.project + '/timeSeries';
     // Monitoring aligns backwards from endTime. Tomorrow's midnight includes today's partial UTC day.
     const end = periodStart(1) + dayMs;
     try {
+        const token = await accessToken(config.account, session, cancellable);
         return await Promise.all(filters.map(async filter => {
             const params = {filter: 'project="' + config.project + '" AND ' + filter,
                 'interval.startTime': new Date(end - 730 * dayMs).toISOString(), 'interval.endTime': new Date(end).toISOString(),
+                view: 'FULL',
                 'aggregation.alignmentPeriod': '86400s', 'aggregation.perSeriesAligner': 'ALIGN_SUM',
                 'aggregation.crossSeriesReducer': 'REDUCE_SUM'};
             const totals = new Map();
